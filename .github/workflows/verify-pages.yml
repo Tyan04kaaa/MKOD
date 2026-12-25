@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for f in index.html app.js bridge.js icons.js style.css mkod.js mkod_bg.wasm mkod.svg manrope.woff2 manrope-ru.woff2 OFL.txt; do
+          for f in index.html app.js art.js switches.js bridge.js icons.js style.css mkod.js mkod_bg.wasm mkod.svg manrope.woff2 manrope-ru.woff2 OFL.txt; do
             url="${SITE}${f}"
             if [[ "$f" == index.html ]]; then url="$SITE"; fi
             mime=$(curl -fsSL --proto '=https' --retry 3 --max-time 20 -w '%{content_type}' "$url" -o "dist/$f")
@@ -35,9 +35,9 @@ jobs:
             if [[ "$f" == mkod_bg.wasm ]]; then [[ "$mime" == application/wasm* ]]; fi
           done
           sha256sum dist/*
-      - name: Test both devices against the published WebHID code
+      - name: Test all devices against the published WebHID code
         run: node tests/web.mjs
-      - name: Open both layouts on the public site in Chrome
+      - name: Test the connection screen and layouts in Chrome
         run: |
           npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
           node tests/live.mjs

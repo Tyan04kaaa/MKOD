@@ -1,111 +1,137 @@
-// Run in the same fresh Chrome tab as the public demo test. Only the HID API
-// is replaced, so the production WebAssembly, discovery and UI all run.
+// In this tab the application's Rust/Wasm, UI and transport are unchanged.
+// Only the WebHID endpoints are replaced with deterministic USB emulators.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { installHid } from "./hid-fixture.mjs";
 import init, { catalog } from "../dist/mkod.js";
-
 export async function checkDiscovery(page) {
   await init({ module_or_path: await readFile(new URL("../dist/mkod_bg.wasm", import.meta.url)) });
   const models = JSON.parse(catalog());
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
-  const status = async (state) =>
-    page.waitForFunction(
-      (value) => document.querySelector("#status span")?.textContent === value,
-      state,
-    );
-  const check = async (index) => {
-    await status("Подключено");
-    const model = models[index];
-    assert.equal(await page.locator("#model").textContent(), model.board.name);
-    assert.equal(await page.locator(".key").count(), model.keys.length);
-  };
+  const click = async (selector) => page.locator(selector).click();
+  const status = async (selector) => page.waitForSelector("#status." + selector);
+  const until = async (fn) => page.waitForFunction(fn);
   await page.addInitScript(installHid, {
     catalog: models,
-    initial: [
-      { model: 0, vendorId: 0x1234 },
-      { model: 1, productName: "SU75 Ultra", profileCount: 1, effects: 0 },
-    ],
+    initial: [{ model: 0, productName: "Alias", unplugOnRate: true }],
   });
   await page.reload();
-  await check(1);
-  assert.equal(await page.locator("#profile").isVisible(), false);
-  assert.equal(await page.locator('[data-tab="light"]').isVisible(), false);
-  assert.equal(await page.evaluate(() => navigator.hid.requests), 0);
-  assert.equal(await page.evaluate(() => navigator.hid.devices[0].commands.length), 0);
-  await page.locator("#details").click();
-  const fields = await page.locator(".hardware dd").allTextContents();
-  assert.deepEqual(fields.slice(0, 2), ["Everglide", "SU75 Pro V2"]);
-  await page.locator("#close").click();
-  await page.evaluate(() => navigator.hid.remove(1));
-  await status("Нет связи");
-  await page.evaluate(() => {
-    navigator.hid.plug(0);
-  });
-  await check(0);
-  assert.equal(await page.locator("#profile").isVisible(), true);
-  assert.equal(await page.locator('[data-tab="light"]').isVisible(), true);
-  console.log(
-    "Auto-detection passed for a previously granted device, limited features and USB replacement",
+  await page.waitForSelector("#connect:enabled");
+  assert.equal(await page.isVisible("#editor"), false);
+  assert.deepEqual(
+    await page.evaluate(() => [
+      navigator.hid.requests,
+      navigator.hid.scans,
+      navigator.hid.devices[0].commands.length,
+    ]),
+    [0, 0, 0],
   );
-
-  // Do not switch a second keyboard into an edited profile.
-  await page.locator("#rapid").click();
-  assert.equal(await page.locator("#save").isEnabled(), true);
+  // The chooser can be cancelled, even with a previous grant.
+  await click("#connect");
+  await page.waitForSelector("#entry:not([inert]) #loading");
+  assert.equal(await page.isVisible("#editor"), false);
   await page.evaluate(() => {
-    navigator.hid.plug(1);
+    navigator.hid.grant = { index: 0 };
   });
-  await page.locator("#device").click();
-  await page.waitForSelector("#usb [data-device]:nth-of-type(2)");
-  assert.equal(await page.locator("#usb [aria-current]").count(), 1);
-  await page.locator("#close").click();
-  await page.evaluate(() => navigator.hid.remove(1));
-  await status("Нет связи");
-  assert.equal(await page.locator("#save").isDisabled(), true);
-  assert.equal(await page.locator("#model").textContent(), models[0].board.name);
-  await page.locator("#connect").click();
-  await page.locator("#no").click();
-  assert.equal(await page.locator("#undo").isEnabled(), true);
-  await page.locator("#undo").click();
-  await check(1);
-  assert.equal(await page.evaluate(() => navigator.hid.devices[1].commits.length), 0);
-  // Manual disconnect must survive another scan.
-  await page.locator("#details").click();
-  await page.locator("#disconnect").click();
-  await status("Деморежим");
-  await page.locator("#device").click();
-  await page.locator("#close").click();
-  await status("Деморежим");
-  assert.equal(await page.evaluate(() => navigator.hid.devices[1].opened), false);
-  console.log("Kept unsaved changes isolated, respected manual disconnect");
-
-  // Two allowed devices arriving together must not be selected by list order.
-  await page.evaluate(() => {
-    navigator.hid.remove(1);
-    navigator.hid.plug(1);
-    navigator.hid.plug(0);
-  });
-  await page.waitForSelector("#modal[open] #usb [data-device]:nth-of-type(2)");
-  assert.equal(await page.evaluate(() => navigator.hid.devices.some((d) => d.opened)), false);
-  await page.locator("#usb [data-device]").last().click();
-  await check(0);
-  assert.equal(await page.evaluate(() => navigator.hid.requests), 0);
-  console.log("Multiple devices require explicit selection");
-  await page.evaluate(() => {
-    navigator.hid.remove(2);
-    navigator.hid.remove(1);
-  });
-  await status("Нет связи");
-  await page.locator("#connect").click();
-  await status("Нет связи");
-  assert.equal(await page.locator("#modal").isVisible(), false);
-  await page.evaluate(() => {
-    navigator.hid.grant = { model: 1 };
-  });
-  await page.locator("#connect").click();
-  await check(1);
+  await click("#connect");
+  await status("online");
   assert.equal(await page.evaluate(() => navigator.hid.requests), 2);
-  console.log("Only explicit clicks requested permission, cancellation kept the editor intact");
-  assert.deepEqual(errors, []);
+  assert.equal(await page.textContent("#model"), models[0].board.name);
+  assert.equal(await page.locator(".key").count(), 66);
+  await click("#currentSwitch");
+  assert.equal(await page.locator(".tile-card").count(), 80);
+  assert.equal(await page.locator("#maker option").count(), 19);
+  await page.selectOption("#maker", "Gateron");
+  await page.fill("#query", "jade");
+  await page.selectOption("#length", "mid");
+  await page.getByText("Magnetic Jade", { exact: true }).click();
+  await page.selectOption("#scope", "selected");
+  await page.selectOption("#presetMode", "0");
+  await page.fill("#presetPress", "4");
+  assert.equal(await page.isDisabled("#setPreset"), true);
+  await page.fill("#presetPress", "0.725");
+  await click("#setPreset");
+  assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
+  assert.equal(await page.inputValue("#n-act"), "0,725");
+  assert.equal(await page.locator(".key.edited").count(), 4);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].travel.size), 0);
+  await click("#save");
+  await click("#yes");
+  await status("online");
+  await until(() => document.querySelector("#save").disabled);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].travel.size), 4);
+  assert.deepEqual(await page.evaluate(() => navigator.hid.devices[0].commits), [2]);
+  assert.equal(
+    await page.evaluate(() =>
+      [...navigator.hid.devices[0].travel.values()].every(
+        (v) => new DataView(v.buffer).getUint16(17, true) === 12464,
+      ),
+    ),
+    true,
+  );
+  await click("#refresh");
+  await status("online");
+  assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
+  assert.equal(await page.inputValue("#n-act"), "0,725");
+  console.log("Chooser, switch hub, thresholds on WASD and read-back passed");
+
+  await click("#rate");
+  assert.equal(await page.locator("[data-hz]").count(), 6);
+  await click('[data-hz="1000"]');
+  await click("#yes");
+  await until(() => document.querySelector("#rate").innerText.includes("1000"));
+  await status("online");
+  assert.deepEqual(await page.evaluate(() => navigator.hid.devices[0].rateWrites), [3]);
+  assert.equal(await page.evaluate(() => navigator.hid.requests), 2);
+  // Acknowledgement without an actual change must not report success.
+  await page.evaluate(() => {
+    navigator.hid.devices[0].ignoreWrite = true;
+  });
+  await click("#rate");
+  await click('[data-hz="2000"]');
+  await click("#yes");
+  await until(() =>
+    document.querySelector("#toast.error")?.textContent.includes("не подтверждено"),
+  );
+  assert.match(await page.innerText("#rate"), /1000/);
+  assert.deepEqual(await page.evaluate(() => navigator.hid.devices[0].rateWrites), [3, 2]);
+  await page.evaluate(() => {
+    navigator.hid.plug(1);
+  });
+  await click("#device");
+  await page.locator("#usb [data-device]").filter({ hasText: models[1].board.name }).click();
+  await status("online");
+  assert.equal(await page.locator(".key").count(), 81);
+  await click("#rapid");
+  await page.evaluate(() => navigator.hid.remove(1));
+  await status("offline");
+  assert.equal(await page.isDisabled("#save"), true);
+  await click("#exit");
+  await click("#yes");
+  await page.waitForSelector("#entry");
+  assert.equal(await page.isVisible("#editor"), false);
+  assert.equal(await page.locator("#hero svg").getAttribute("data-shape"), "0");
+  console.log("Rate verification, re-enumeration, mismatch and unplug handling passed");
+  await page.evaluate(() => {
+    navigator.hid.grant = { model: 2 };
+  });
+  await click("#connect");
+  await status("online");
+  assert.equal(await page.locator("#keyboard.pad .key").count(), 3);
+  assert.equal(await page.isVisible("#rate"), false);
+  assert.equal(await page.isVisible("nav [data-tab=travel]"), false);
+  await click('[data-code="4"]');
+  await click("#save");
+  await click("#yes");
+  await status("online");
+  assert.deepEqual(await page.evaluate(() => navigator.hid.devices[1].commits), [13]);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[1].records[0][21]), 4);
+  await click("nav [data-tab=test]");
+  await until(() => document.querySelector("#current")?.textContent === "1250");
+  await click("nav [data-tab=hub]");
+  await page.locator("[data-sw]").first().click();
+  assert.equal(await page.locator("#setPreset").count(), 0);
+  await click("#close");
+  await click("#exit");
+  await page.waitForSelector("#entry");
+  console.log("O3C FN0 remapping, live depth and feature gating passed");
 }

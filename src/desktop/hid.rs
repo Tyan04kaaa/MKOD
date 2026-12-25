@@ -17,15 +17,29 @@ impl Transport for Native {
         {
             return Err("Неполный запрос USB.".into());
         }
-        let mut reply = [0; 65];
-        let n = self
-            .0
-            .read_timeout(&mut reply, 1500)
-            .map_err(|e| format!("Ошибка чтения HID: {e}"))?;
-        match n {
-            0 => Err("Нет ответа. Проверьте кабель и закройте другие драйверы.".into()),
-            65 if reply[0] == id => Ok(reply[1..].to_vec()),
-            _ => Ok(reply[..n].to_vec()),
+        let mut reply = [0; 1025];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        loop {
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as i32;
+            let n = self
+                .0
+                .read_timeout(&mut reply, left)
+                .map_err(|e| format!("Ошибка чтения HID: {e}"))?;
+            if n == 0 || left == 0 {
+                return Err("Нет ответа. Проверьте кабель и закройте другие драйверы.".into());
+            }
+            if id == 0 {
+                return Ok(if n == 65 && reply[0] == 0 {
+                    reply[1..n].to_vec()
+                } else {
+                    reply[..n].to_vec()
+                });
+            }
+            if n >= 8 && reply[0] == id && reply[1] == bytes[0] && reply[6..8] == bytes[5..7] {
+                return Ok(reply[1..n].to_vec());
+            }
         }
     }
 }

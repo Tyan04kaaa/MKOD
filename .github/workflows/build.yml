@@ -25,7 +25,7 @@ jobs:
             README.md
             PROTOCOL.md
             docs/mkod.png
-            linux/70-mkod.rules
+            linux/
   web:
     runs-on: ubuntu-24.04
     steps:

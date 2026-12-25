@@ -21,18 +21,25 @@ pub fn start() -> Result<()> {
         }
         for hid::Choice { id, board } in boards {
             let state = devices.connect(id)?;
+            let rate = state["hz"]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .map_or_else(|| "частота неизвестна".into(), |v| format!("USB {v} Гц"));
             println!(
-                "{} [{:04X}:{:04X}] · {} · USB {} Гц · {} клавиш · профиль {}/{} · прошивка {}",
+                "{} [{:04X}:{:04X}] · {} · {} · {} клавиш · профиль {}/{} · прошивка {}",
                 board.name,
                 board.vendor_id,
                 board.product_id,
                 state["protocol"].as_str().unwrap_or_default(),
-                state["hz"],
+                rate,
                 state["keys"].as_array().unwrap().len(),
                 state["profile"].as_u64().unwrap() + 1,
                 state["profiles"].as_array().unwrap().len(),
                 state["firmware"].as_str().unwrap_or_default()
             );
+            if state["rates"].as_array().is_some_and(|r| !r.is_empty()) {
+                println!("Частоты опроса, Гц: {}", state["rates"]);
+            }
             let live = devices.run(id, Command::Depth)?;
             if devices.run(id, Command::Read)? != state {
                 return Err("Данные изменились.".into());
@@ -204,6 +211,8 @@ fn serve(mut devices: Devices, open: bool) -> Result<()> {
                 "/style.css" => ("text/css", include_bytes!("../../ui/style.css")),
                 "/app.js" => ("text/javascript", include_bytes!("../../ui/app.js")),
                 "/bridge.js" => ("text/javascript", include_bytes!("../../ui/bridge.js")),
+                "/art.js" => ("text/javascript", include_bytes!("../../ui/art.js")),
+                "/switches.js" => ("text/javascript", include_bytes!("../../ui/switches.js")),
                 "/icons.js" => ("text/javascript", include_bytes!("../../ui/icons.js")),
                 "/mkod.svg" => ("image/svg+xml", include_bytes!("../../ui/mkod.svg")),
                 "/manrope.woff2" => ("font/woff2", include_bytes!("../../ui/manrope.woff2")),

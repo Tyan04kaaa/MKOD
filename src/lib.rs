@@ -45,6 +45,8 @@ pub struct Key {
     pub code: u16,
     pub travel: Travel,
     pub range: u16,
+    pub axis: Option<u16>,
+    pub mappable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +83,7 @@ pub struct Snapshot {
     pub profile: u8,
     pub profiles: Vec<String>,
     pub hz: u16,
+    pub rates: Vec<u16>,
     pub step: u16,
     pub keys: Vec<Key>,
     pub light: Light,
@@ -90,6 +93,7 @@ pub struct Snapshot {
 
 /// A virtual device for exploring the editor without touching any HID endpoint.
 pub fn preview(board: Board) -> Snapshot {
+    let sayo = board.protocol == boards::Protocol::SayoV2;
     let keys = board
         .layout()
         .into_iter()
@@ -98,7 +102,9 @@ pub fn preview(board: Board) -> Snapshot {
             Key {
                 pos,
                 code: pos.original,
-                range: 3500,
+                range: if sayo { 4000 } else { 3390 },
+                axis: if sayo { None } else { Some(12464) },
+                mappable: pos.original != 0xf101,
                 travel: Travel {
                     mode: u8::from(wasd),
                     press: 1500,
@@ -117,10 +123,15 @@ pub fn preview(board: Board) -> Snapshot {
         capabilities: driver::preview_capabilities(board.protocol),
         firmware: String::new(),
         protocol: String::new(),
-        hz: 8000,
+        hz: if sayo { 0 } else { 8000 },
+        rates: if sayo { vec![] } else { driver::RATES.to_vec() },
         step: 1,
         profile: 0,
-        profiles: (1..=4).map(|n| format!("Профиль {n}")).collect(),
+        profiles: if sayo {
+            vec!["FN0".into()]
+        } else {
+            (1..=4).map(|n| format!("Профиль {n}")).collect()
+        },
         keys,
         effects: 20,
         light: Light {

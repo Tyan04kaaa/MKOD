@@ -94,7 +94,12 @@ function exchange(device, id, message) {
       if (event.reportId !== id) return;
       const { buffer, byteOffset, byteLength } = event.data;
       const bytes = new Uint8Array(buffer, byteOffset, byteLength);
-      if (bytes[0] !== message[0] || bytes[1] !== message[1]) return;
+      if (
+        id === 0
+          ? bytes[0] !== message[0] || bytes[1] !== message[1]
+          : bytes[0] !== message[0] || bytes[5] !== message[5] || bytes[6] !== message[6]
+      )
+        return;
       end();
       resolve(bytes.slice());
     };
@@ -110,15 +115,18 @@ function exchange(device, id, message) {
   });
 }
 
+function interfaces() {
+  return models.flatMap(({ board: b }) =>
+    b.alternate ? [b, { ...b, usagePage: b.alternate[0], usage: b.alternate[1] }] : [b],
+  );
+}
 function match(device) {
-  return models
-    .map((m) => m.board)
-    .find(
-      (b) =>
-        b.vendorId === device.vendorId &&
-        b.productId === device.productId &&
-        device.collections?.some((c) => c.usagePage === b.usagePage && c.usage === b.usage),
-    );
+  return interfaces().find(
+    (b) =>
+      b.vendorId === device.vendorId &&
+      b.productId === device.productId &&
+      device.collections?.some((c) => c.usagePage === b.usagePage && c.usage === b.usage),
+  );
 }
 
 async function closeDevice() {
@@ -135,7 +143,7 @@ export const disconnect = () => serial(closeDevice);
 async function requestAccess() {
   if (!navigator.hid)
     throw new Error("Нужен Chrome или Edge с WebHID. Откройте MKOD через HTTPS или localhost.");
-  const filters = models.map(({ board: { vendorId, productId, usagePage, usage } }) => ({
+  const filters = interfaces().map(({ vendorId, productId, usagePage, usage }) => ({
     vendorId,
     productId,
     usagePage,
@@ -146,7 +154,7 @@ async function requestAccess() {
     throw error;
   });
   if (!devices.length) return null;
-  const device = devices.find(match);
+  const device = devices.find((d) => match(d)?.usagePage === 0xff12) || devices.find(match);
   if (!device) throw new Error("Не найден интерфейс настройки этой клавиатуры.");
   return candidate(device);
 }
@@ -189,7 +197,7 @@ export function run(command) {
     if (id === null || id !== activeId) throw new Error("Устройство отключено.");
     if (desktop) return native({ op: "run", id, command });
     const data = await keyboard.run(JSON.stringify(command));
-    if (id !== activeId) throw new Error("Устройство отключено.");
+    if (id !== activeId && command.op !== "rate") throw new Error("Устройство отключено.");
     return JSON.parse(data);
   });
 }

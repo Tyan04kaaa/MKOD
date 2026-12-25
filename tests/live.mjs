@@ -11,7 +11,11 @@ const browser = await chromium.launch({
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(10000);
-  page.on("pageerror", (error) => console.error(error.message));
+  const errors = [];
+  page.on("pageerror", (error) => {
+    errors.push(error.message);
+    console.error(error.message);
+  });
   const url = process.env.SITE || "https://tyan04kaaa.github.io/MKOD/";
   // A first-run Chrome trust-store refresh can interrupt the initial navigation.
   const response = await page.goto(url).catch((error) => {
@@ -19,9 +23,12 @@ try {
     return page.goto(url);
   });
   assert.equal(response.status(), 200);
-  await page.locator("#matrix .key").first().waitFor();
+  await page.waitForSelector("#connect:enabled");
+  assert.equal(await page.isVisible("#editor"), false);
+  await page.click("#tryDemo");
+  await page.click('[data-demo="0"]');
   const checkBoard = async (name, count) => {
-    await page.getByText(name, { exact: true }).first().waitFor();
+    await page.locator("#model").filter({ hasText: name }).waitFor();
     assert.equal(await page.locator("#matrix .key").count(), count);
     console.log("Rendered", name, count, "keys at", page.url());
   };
@@ -29,7 +36,11 @@ try {
   await page.locator("#device").click();
   await page.locator('[data-demo="1"]').click();
   await checkBoard("Everglide SU75 Pro V2", 81);
+  await page.click("#device");
+  await page.click('[data-demo="2"]');
+  await checkBoard("SayoDevice O3C", 3);
   await checkDiscovery(page);
+  assert.deepEqual(errors, []);
 } finally {
   await browser.close();
 }

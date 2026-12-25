@@ -3,6 +3,21 @@
 import assert from "node:assert/strict";
 import { installHid } from "./hid-fixture.mjs";
 import { readFile } from "node:fs/promises";
+import { switches, styles, presetTravel, profileFor } from "../dist/switches.js";
+
+assert.equal(new Set(switches.map((s) => s.id)).size, 80);
+assert.equal(new Set(switches.map((s) => s.brand)).size, 18);
+const axes = switches.flatMap((sw) => (sw.axis ? [sw.axis] : []));
+assert.equal(new Set(axes).size, axes.length);
+for (const sw of switches) {
+  for (const i of styles.keys()) {
+    const travel = presetTravel(profileFor(sw, i), 3390, 10);
+    assert.equal(travel.press % 10, 0);
+    assert.ok(travel.press >= travel.top && travel.first <= 3390 - travel.bottom);
+    assert.equal(travel.mode, Number(styles[i].rt));
+  }
+}
+assert.throws(() => presetTravel({ ...styles[1], press: 3500 }, 3390, 1));
 
 globalThis.location = new URL("https://example.org/MKOD/");
 globalThis.fetch = async (url) => {
@@ -15,9 +30,9 @@ const bridge = await import("../dist/bridge.js");
 const catalog = await bridge.init(() => {
   throw Error("unexpected disconnect");
 });
-assert.equal(catalog.length, 2);
+assert.equal(catalog.length, 3);
 
-for (const config of catalog) {
+for (const config of catalog.slice(0, 2)) {
   const device = hid.create(config);
   hid.requestDevice = async ({ filters }) => {
     assert(
@@ -47,9 +62,69 @@ for (const config of catalog) {
   assert.equal(state.keys[w].travel.press, 1321);
   const other = await bridge.run({ op: "switch", profile: 2 });
   assert.equal(other.profile, 2);
+  assert.deepEqual(other.rates, [8000, 4000, 2000, 1000, 500, 250]);
+  await assert.rejects(bridge.run({ op: "rate", hz: 375 }));
+  assert.deepEqual(await bridge.run({ op: "rate", hz: 2000 }), { ack: true, reconnect: true });
+  assert.deepEqual(device.rateWrites, [2]);
+  await bridge.disconnect();
+  assert.equal((await bridge.connect()).hz, 2000);
   await bridge.disconnect();
   assert.equal(device.opened, false);
   console.log("WebHID simulation passed for", result.board.name);
+}
+
+for (const [usagePage, usage] of [
+  [0xff12, 2],
+  [0xff11, 1],
+]) {
+  const device = hid.create(catalog[2], { collections: [{ usagePage, usage }] });
+  hid.requestDevice = async ({ filters }) => {
+    assert(
+      filters.some(
+        (f) =>
+          f.vendorId === 0x8089 &&
+          f.productId === 9 &&
+          f.usagePage === usagePage &&
+          f.usage === usage,
+      ),
+    );
+    return [device];
+  };
+  const sayo = await bridge.connect();
+  assert.equal(sayo.board.name, "SayoDevice O3C");
+  assert.equal(sayo.keys.length, 3);
+  assert.deepEqual(sayo.rates, []);
+  assert.equal(sayo.capabilities.actuation, false);
+  assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+  if (usagePage === 0xff12)
+    assert.deepEqual(device.depthHeader, [0x22, 0x12, 0x3c, 0x13, 5, 0, 0x15, 1]);
+  await assert.rejects(bridge.run({ op: "rate", hz: 4000 }));
+  const apply = (code) =>
+    bridge.run({
+      op: "apply",
+      profile: 0,
+      keys: [{ row: 0, col: 0, code, travel: sayo.keys[0].travel }],
+    });
+  const initial = device.records[0].slice();
+  assert.equal((await apply(4)).keys[0].code, 4);
+  initial[21] = 4;
+  assert.deepEqual(device.records[0], initial);
+  assert.equal((await apply(225)).keys[0].code, 225);
+  assert.deepEqual(device.commits, [13, 13]);
+  device.ignoreWrite = true;
+  await assert.rejects(apply(6));
+  assert.deepEqual(device.commits, [13, 13]);
+  device.corrupt = true;
+  await assert.rejects(bridge.connect());
+  device.corrupt = false;
+  device.boardId = 10;
+  await assert.rejects(bridge.connect(), /O3C/);
+  device.boardId = 9;
+  device.records[0][22] = 1;
+  assert.equal((await bridge.connect()).keys[0].mappable, false);
+  await assert.rejects(apply(5));
+  await bridge.disconnect();
+  console.log("SayoDevice O3C USB simulation passed on", usagePage.toString(16));
 }
 
 // Previously granted keyboards are discovered without a permission request.

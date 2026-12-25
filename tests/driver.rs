@@ -6,7 +6,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[test]
 fn physical_layouts() {
-    for (board, expected) in MODELS.into_iter().zip([66, 81]) {
+    for (board, expected) in MODELS.into_iter().zip([66, 81, 3]) {
         let keys = board.layout();
         assert_eq!(keys.len(), expected);
         for (i, a) in keys.iter().enumerate() {
@@ -29,10 +29,10 @@ fn physical_layouts() {
             .collect();
         assert_eq!(
             spaces,
-            if expected == 66 {
-                vec![4, 6, 8]
-            } else {
-                vec![6]
+            match expected {
+                66 => vec![4, 6, 8],
+                81 => vec![6],
+                _ => vec![],
             }
         );
     }
@@ -57,7 +57,11 @@ fn filter_by_revision_and_collection() {
     }
     assert_eq!(model(0x1ca6, 0x3007, 0xffb0, 1), Some(MODELS[1]));
     assert_eq!(model(0x1ca6, 0x3009, 0xffb0, 1), Some(MODELS[0]));
+    assert_eq!(model(0x8089, 9, 0xff11, 1).unwrap().usage_page, 0xff11);
     for (vid, pid, page, usage) in [
+        (0x8089, 9, 0xff11, 2),
+        (0x8089, 9, 0xff12, 1),
+        (0x8089, 9, 1, 6),
         (0x1ca6, 0x3002, 0xffb0, 1),
         (0x1ca6, 0x3009, 1, 6),
         (0x1ca6, 0x3007, 0xff80, 1),
@@ -72,6 +76,7 @@ type Frame = [u8; 64];
 struct Memory {
     board: u32,
     minor: u8,
+    rate: u8,
     effects: u8,
     boot: bool,
     profile: u8,
@@ -99,6 +104,7 @@ fn fixture(board: Board) -> (Session<Stub>, Stub) {
     let live = Stub(Rc::new(RefCell::new(Memory {
         board: board.board_id,
         minor: 3,
+        rate: 0,
         effects: 20,
         boot: false,
         profile: 1,
@@ -146,7 +152,9 @@ impl Transport for Stub {
             [2, 3, 1, ..] => a[3] = dev.profile,
             [2, 3, 2, p, ..] => dev.profile = p,
             [2, 3, 3, _, ..] => {}
-            [2, 5, 1, ..] => a[3] = 0,
+            [2, 5, 0, ..] => a[3..9].copy_from_slice(&[5, 0, 2, 3, 3, 99]),
+            [2, 5, 1, ..] => a[3] = dev.rate,
+            [2, 5, 2, value, ..] => dev.rate = value,
             [2, 12, 0, ..] => a[3] = 1,
             [2, 8, 0, ..] => {
                 a[3] = u8::from(dev.effects > 0);
@@ -213,7 +221,7 @@ fn writes(dev: &Stub) -> Vec<Frame> {
         .filter(|r| {
             matches!(
                 r[..],
-                [4, 2, ..] | [2, 2, ..] | [2, 3, 2, ..] | [5, 2, ..] | [3, 4, ..]
+                [2, 5, 2, ..] | [4, 2, ..] | [2, 2, ..] | [2, 3, 2, ..] | [5, 2, ..] | [3, 4, ..]
             )
         })
         .copied()
@@ -269,7 +277,7 @@ fn adapts_to_older_firmware_and_missing_lighting_zone() {
 
 #[test]
 fn verified_changes_include_only_selected_groups() {
-    for board in MODELS {
+    for board in MODELS.into_iter().take(2) {
         let (mut s, dev) = fixture(board);
         let before = run(&mut s, json!({"op":"read"})).unwrap();
         let mut request = apply(json!([change()]));
@@ -393,4 +401,23 @@ fn no_raw_api() {
     let mut req = apply(json!([change()]));
     req["keys"][0]["calibrate"] = json!(0);
     assert!(serde_json::from_value::<Command>(req).is_err());
+}
+
+#[test]
+fn polling_rate_only_once_and_only_if_advertised() {
+    let (mut s, d) = fixture(MODELS[0]);
+    let before = run(&mut s, json!({"op":"read"})).unwrap();
+    assert_eq!(before["rates"], json!([8000, 2000, 1000]));
+    for value in [0, 125, 123, 4000, 8000] {
+        assert!(run(&mut s, json!({"op":"rate","hz":value})).is_err());
+    }
+    assert!(writes(&d).is_empty());
+    assert_eq!(
+        run(&mut s, json!({"op":"rate","hz":2000})).unwrap()["reconnect"],
+        true
+    );
+    assert_eq!(&d.0.borrow().sent.last().unwrap()[..4], &[2, 5, 2, 2]);
+    assert!(run(&mut s, json!({"op":"rate","hz":1000})).is_err());
+    assert_eq!(writes(&d).len(), 1);
+    assert_eq!(run(&mut s, json!({"op":"read"})).unwrap()["hz"], 2000);
 }

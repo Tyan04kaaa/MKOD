@@ -5,7 +5,26 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       super();
       this.config = model;
       Object.assign(this, model.board);
-      this.collections = [{ usagePage: 0xffb0, usage: 1 }];
+      this.collections = [{ usagePage: this.usagePage, usage: this.usage }];
+      this.rate = 0;
+      this.rateWrites = [];
+      if (this.protocol === "SayoV2") {
+        this.records = model.keys.map((key, i) => {
+          const record = new Uint8Array(56);
+          const view = new DataView(record.buffer);
+          record[0] = 1;
+          for (const [offset, n] of [
+            [4, 1000 + 2000 * i],
+            [6, 3000],
+            [8, 1800],
+            [10, 1800],
+          ])
+            view.setUint16(offset, n, true);
+          record[21] = key.code;
+          record[30] = 0x4f;
+          return record;
+        });
+      }
       this.profile = 0;
       this.travel = new Map();
       this.commits = [];
@@ -19,7 +38,43 @@ export function installHid({ catalog = [], initial = [] } = {}) {
     async close() {
       this.opened = false;
     }
+    sayo(id, packet) {
+      const large = this.collections[0].usagePage === 0xff12;
+      if (!this.opened || id !== (large ? 0x22 : 0x21) || packet.length !== (large ? 1023 : 63))
+        throw Error("Invalid Sayo frame");
+      const frame = Uint8Array.of(id, ...packet);
+      const view = new DataView(frame.buffer);
+      const sum = () => {
+        let n = 0;
+        for (let i = 0; i < frame.length; i += 2) if (i !== 2) n += view.getUint16(i, true);
+        return n & 0xffff;
+      };
+      if (view.getUint16(2, true) !== sum()) throw Error("Checksum");
+      const cmd = frame[6],
+        i = frame[7],
+        length = view.getUint16(4, true) - 4;
+      this.commands.push(cmd);
+      let payload = [];
+      if (cmd === 0x00 && !length) payload = [this.boardId, 0, 31, 0];
+      else if (cmd === 0x15 && i === 1 && length === 1) {
+        this.depthHeader = Array.from(frame.slice(0, 8));
+        payload = [0, 0, 0xe2, 4, 0, 0];
+      } else if (cmd === 0x10 && !length) payload = this.records[i];
+      else if (cmd === 0x10 && length === 56) {
+        if (!this.ignoreWrite) this.records[i] = frame.slice(8, 64);
+      } else if (cmd === 0x0d && !length) this.commits.push(cmd);
+      else throw Error("Unexpected Sayo command");
+      frame.fill(0, 8);
+      frame.set(payload, 8);
+      view.setUint16(4, 4 + payload.length, true);
+      view.setUint16(2, this.corrupt ? 0 : sum(), true);
+      const response = new Event("inputreport");
+      response.reportId = id;
+      response.data = new DataView(frame.buffer, 1);
+      queueMicrotask(() => this.dispatchEvent(response));
+    }
     async sendReport(id, packet) {
+      if (this.protocol === "SayoV2") return this.sayo(id, packet);
       if (!this.opened || id !== 0 || packet.length !== 64) throw Error("Invalid HID report");
       this.commands.push(packet[0] * 256 + packet[1]);
       const a = packet.slice();
@@ -39,6 +94,17 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           a[3] = x === 0 ? this.profileCount : x === 1 ? this.profile : y;
           break;
         case 0x0205:
+          if (x === 0) a.set([6, 0, 1, 2, 3, 4, 5], 3);
+          if (x === 1) a[3] = this.rate;
+          if (x === 2) {
+            this.rateWrites.push(y);
+            if (!this.ignoreWrite) this.rate = y;
+            if (this.unplugOnRate) {
+              const index = hid.devices.indexOf(this);
+              hid.remove(index);
+              setTimeout(() => hid.plug(0, { rate: y, rateWrites: this.rateWrites }), 60);
+            }
+          }
           break;
         case 0x020c:
           a[3] = 1;
@@ -63,6 +129,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
               [9, 250],
               [11, 150],
               [13, 150],
+              [21, 12464],
               [23, 3500],
             ])
               view.setUint16(i, n, true);
@@ -94,10 +161,16 @@ export function installHid({ catalog = [], initial = [] } = {}) {
   hid.create = (config, extra) => Object.assign(new FakeDevice(config), extra);
   hid.devices = initial.map(({ model, ...extra }) => hid.create(catalog[model], extra));
   hid.requests = 0;
-  hid.getDevices = async () => [...hid.devices];
-  hid.requestDevice = async () => {
+  hid.scans = 0;
+  hid.getDevices = async () => {
+    hid.scans++;
+    return [...hid.devices];
+  };
+  hid.requestDevice = async ({ filters }) => {
+    hid.filters = filters;
     hid.requests++;
     if (!hid.grant) return [];
+    if (hid.grant.index !== undefined) return [hid.devices[hid.grant.index]];
     const device = hid.create(catalog[hid.grant.model]);
     hid.devices.push(device);
     return [device];

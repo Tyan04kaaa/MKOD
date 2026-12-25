@@ -1,5 +1,5 @@
 //! Everglide SparkLink v2. See PROTOCOL.md for packet layout and verification.
-use super::{Change, Command, Transport};
+use super::{Change, Command, RATES, Transport};
 use crate::{Board, Capabilities, Key, Light, Result, Snapshot, Travel};
 use serde_json::{Value, json};
 
@@ -24,7 +24,7 @@ const VERIFY: &str = "Клавиатура не подтвердила изме�
 #[derive(PartialEq)]
 struct State {
     view: Snapshot,
-    // Raw bytes stay inside the driver. No UID, calibration or switch ID in the UI.
+    // The UI can match the reported axis ID, but cannot write it or calibration.
     device: Frame,
     sensors: Vec<Frame>,
     palette: Frame,
@@ -146,11 +146,19 @@ impl<T: Transport> SparkLink<T> {
                 name
             });
         }
+        let available = self.get(&[2, 5, 0]).await?;
+        let mut rates = Vec::new();
+        if let Some(list) = available.get(4..4 + usize::from(available[3])) {
+            for &i in list {
+                if let Some(&hz) = RATES.get(usize::from(i))
+                    && !rates.contains(&hz)
+                {
+                    rates.push(hz);
+                }
+            }
+        }
         let rate = self.get(&[2, 5, 1]).await?[3];
-        let hz = [8000, 4000, 2000, 1000, 500, 250]
-            .get(rate as usize)
-            .copied()
-            .unwrap_or(0);
+        let hz = RATES.get(rate as usize).copied().unwrap_or(0);
         let step = u16::from(self.get(&[2, 12, 0]).await?[3]).max(1);
         let areas = self.get(&[2, 8, 0]).await?;
         let effects = if areas[3] > 0 && areas[4] == 0 {
@@ -194,6 +202,8 @@ impl<T: Transport> SparkLink<T> {
                     code,
                     travel: travel(&f),
                     range,
+                    axis: Some(word(&f, 21)),
+                    mappable: code != 0xf101 && pos.original != 0xf101,
                 });
                 sensors.push(f);
             }
@@ -209,6 +219,7 @@ impl<T: Transport> SparkLink<T> {
             profile,
             profiles,
             hz,
+            rates,
             step,
             keys,
             light,
@@ -245,6 +256,21 @@ impl<T: Transport> SparkLink<T> {
                     return Err(STALE.into());
                 }
                 return self.depth().await;
+            }
+            Command::Rate { hz } => {
+                let before = self.state.as_ref().ok_or(STALE)?;
+                if !before.view.rates.contains(&hz) || before.view.hz == hz {
+                    return Err("Выберите доступную частоту опроса.".into());
+                }
+                let index = RATES.iter().position(|r| *r == hz).ok_or(INVALID)? as u8;
+                let before = self.state.take().unwrap();
+                if before != self.read().await? {
+                    return Err(STALE.into());
+                }
+                // The device can re-enumerate before the reply. Never retry this
+                // write. The caller must reopen it and verify the observed Hz.
+                let reply = self.send(&[2, 5, 2, index], 2).await;
+                return Ok(json!({"reconnect":true,"ack":reply.is_ok()}));
             }
             Command::Switch { profile } => {
                 let previous = self.state.take().ok_or(STALE)?;

@@ -1,5 +1,9 @@
 // Thin, single-colour strokes at a common 24 × 24 grid.
 const lines = {
+  cube: '<path d="m12 2 9 5v10l-9 5-9-5V7zm0 10 9-5m-9 5L3 7m9 5v10M7.5 4.5l9 5"/>',
+  right: '<path d="M4 12h16m-6-6 6 6-6 6"/>',
+  exit: '<path d="M10 4H4v16h6m-1-8h12l-5-5m5 5-5 5"/>',
+  search: '<circle cx="10" cy="10" r="6.6"/><path d="m15 15 5 5"/>',
   keyboard:
     '<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M5.5 9h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1m3.2 0h.1m-13 3h.1m3.1 0h.1m3.1 0h.1m3.1 0h.1m3.2 0h.1M8 15.3h8"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
@@ -36,38 +40,4 @@ const lines = {
 };
 export function icon(name, size = 18, rotate = 0) {
   return `<svg width="${size}" height="${size}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><g transform="rotate(${rotate} 12 12)">${lines[name]}</g></svg>`;
-}
-
-export function switchGraphic() {
-  return `<svg class="switch-art" viewBox="0 0 124 116" aria-hidden="true">
-  <defs>
-   <linearGradient id="front" x2=".3" y2="1"><stop stop-color="#63666e"/><stop offset="1" stop-color="#292c32"/></linearGradient>
-   <linearGradient id="side" x2="0" y2="1"><stop stop-color="#42464f"/><stop offset="1" stop-color="#191c20"/></linearGradient>
-   <linearGradient id="top" x2="1" y2="1"><stop stop-color="#777a82"/><stop offset="1" stop-color="#42454e"/></linearGradient>
-   <linearGradient id="stem" x2="0" y2="1"><stop stop-color="#ffab7b"/><stop offset="1" stop-color="#f25927"/></linearGradient>
-  </defs>
-  <g stroke-linejoin="round" stroke-width="1.15">
-   <g stroke="#767981">
-    <path fill="url(#front)" d="m19 62 43 19v23L24 86z"/>
-    <path fill="url(#side)" d="M62 81l44-19-5 24-39 18z"/>
-    <path fill="#181a1e" d="m15 55 47-23 48 23-48 23z"/>
-    <path fill="#44474d" d="m15 55 47 23v7L15 63z"/>
-    <path fill="#262932" d="M62 78l48-23v8L62 85z"/>
-    <path fill="url(#front)" d="M20 54l8-16 34 16v20z"/>
-    <path fill="url(#side)" d="M62 54l35-16 8 16-43 20z"/>
-    <path fill="url(#top)" stroke="#91939a" d="M28 38 62 22l35 16-35 16z"/>
-    <path fill="#15171b" d="m39 38 23-11 24 11-24 11z"/>
-    <path fill="#282b31" d="m29 57 15 7v-8l-13-6zm52 8 14-7-2-8-12 6z"/>
-   </g>
-   <g id="stemPart">
-    <path fill="#df5728" stroke="#ff915f" d="m44 26 18 9v12l-18-9z"/>
-    <path fill="#a83915" stroke="#ff814f" d="m62 35 19-9v12l-19 9z"/>
-    <path fill="#ff7742" stroke="#ffa97e" d="m44 26 18-9 19 9-19 9z"/>
-    <path fill="url(#stem)" stroke="#ffae80" d="m47 15 6-3 9 4 9-4 6 3-9 4 9 4-6 3-9-4-9 4-6-3 9-4z"/>
-    <path fill="#ee612e" stroke="#fa7942" d="m47 23 6 3v8l-6-3zm15-1 9 4v8l-9-4zM47 15l9 4-9 4z"/>
-    <path fill="#b8441c" stroke="#ed652c" d="m53 26 9-4v8l-9 4zm18 0 6-3v8l-6 3zm-3-7 9-4v8z"/>
-   </g>
-   <path d="m16 55 46 22 47-22" fill="none" stroke="#ff784a" stroke-width="1.4" opacity=".85"/>
-  </g>
- </svg>`;
 }

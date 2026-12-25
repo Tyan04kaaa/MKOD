@@ -4,6 +4,7 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Protocol {
     SparkLinkV2,
+    SayoV2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -18,6 +19,7 @@ pub struct Board {
     pub product_id: u16,
     pub usage_page: u16,
     pub usage: u16,
+    pub alternate: Option<[u16; 2]>,
     pub board_id: u32,
     pub protocol: Protocol,
     layout: Layout,
@@ -27,9 +29,10 @@ pub struct Board {
 enum Layout {
     Su66,
     Su75,
+    O3c,
 }
 
-pub const MODELS: [Board; 2] = [
+pub const MODELS: [Board; 3] = [
     Board {
         manufacturer: "Everglide",
         model: "SU66 Max",
@@ -38,6 +41,7 @@ pub const MODELS: [Board; 2] = [
         product_id: 0x3009,
         usage_page: 0xffb0,
         usage: 1,
+        alternate: None,
         board_id: 0x00300009,
         protocol: Protocol::SparkLinkV2,
         layout: Layout::Su66,
@@ -50,20 +54,56 @@ pub const MODELS: [Board; 2] = [
         product_id: 0x3007,
         usage_page: 0xffb0,
         usage: 1,
+        alternate: None,
         board_id: 0x00300007,
         protocol: Protocol::SparkLinkV2,
         layout: Layout::Su75,
+    },
+    Board {
+        manufacturer: "SayoDevice",
+        model: "O3C",
+        name: "SayoDevice O3C",
+        vendor_id: 0x8089,
+        product_id: 0x0009,
+        usage_page: 0xff12,
+        usage: 2,
+        alternate: Some([0xff11, 1]),
+        board_id: 9,
+        protocol: Protocol::SayoV2,
+        layout: Layout::O3c,
     },
 ];
 
 pub fn model(vid: u16, pid: u16, page: u16, usage: u16) -> Option<Board> {
     MODELS
         .into_iter()
-        .find(|m| (m.vendor_id, m.product_id, m.usage_page, m.usage) == (vid, pid, page, usage))
+        .find(|m| {
+            (m.vendor_id, m.product_id) == (vid, pid)
+                && ((m.usage_page, m.usage) == (page, usage) || m.alternate == Some([page, usage]))
+        })
+        .map(|m| Board {
+            usage_page: page,
+            usage,
+            ..m
+        })
 }
 
 impl Board {
     pub fn layout(self) -> Vec<Position> {
+        if self.layout == Layout::O3c {
+            return [29, 27, 6]
+                .into_iter()
+                .enumerate()
+                .map(|(i, original)| Position {
+                    row: 0,
+                    col: i as u8,
+                    x: 4 * i as u8,
+                    y: 0,
+                    width: 4,
+                    original,
+                })
+                .collect();
+        }
         let wide = self.layout == Layout::Su75;
         let mut keys = Vec::with_capacity(if wide { 81 } else { 66 });
         // Matrix columns are NOT consecutive on the lower rows. Keep the holes.

@@ -2,62 +2,161 @@
 <html lang="ru">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#111214" />
-    <title>MKOD — Настройка клавиатуры</title>
+    <meta name="theme-color" content="#0c1013" />
+    <title>MKOD — Подключение</title>
     <link rel="icon" href="./mkod.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="./style.css" />
     <script type="module" src="./app.js"></script>
   </head>
   <body>
-    <header>
-      <div class="head">
-        <div class="brand" aria-label="MKOD"><img src="./mkod.svg" alt="" /><span>MKOD</span></div>
-        <i class="divider"></i>
-        <button id="device" class="plain" title="Выбрать клавиатуру" aria-haspopup="dialog">
-          <span data-icon="keyboard"></span><span id="model">Клавиатура</span
-          ><span data-icon="chevron"></span>
-        </button>
-        <div class="spacer"></div>
-        <div id="status" role="status"><i></i><span>Загрузка</span></div>
-        <button id="connect" class="primary"><span data-icon="plug"></span>Подключить</button>
-        <i class="divider end"></i>
-        <button class="plain square" id="help" title="Справка" aria-label="Справка">
-          <span data-icon="help"></span>
-        </button>
+    <div id="entry">
+      <div class="entry-top">
+        <div class="brand"><img src="./mkod.svg" alt="" />MKOD</div>
+        <button class="plain" id="introHelp"><span data-icon="help"></span>Справка</button>
       </div>
-    </header>
-
-    <main hidden>
-      <div class="tabs">
+      <div class="welcome">
+        <div class="intro">
+          <div class="eyebrow"><i></i> Настройка по USB</div>
+          <h1>Подключите<br /><em>клавиатуру</em></h1>
+          <p id="introText">
+            Подключите устройство по USB и разрешите доступ к нему в окне браузера.
+          </p>
+          <div class="entry-actions">
+            <button class="primary" id="connect" disabled>
+              <span data-icon="plug"></span><span>Подключить</span>
+            </button>
+            <button class="plain" id="tryDemo" disabled>
+              Деморежим <span data-icon="right"></span>
+            </button>
+          </div>
+          <p id="loading" role="status">Загрузка MKOD…</p>
+        </div>
+        <div class="showcase" aria-hidden="true">
+          <div class="guide"></div>
+          <div class="orbit"></div>
+          <div id="hero"></div>
+          <span class="cross c1">+</span><span class="cross c2">+</span>
+          <span class="cross c3">+</span><span class="cross c4">+</span>
+        </div>
+      </div>
+      <div class="entry-bottom">
+        <span data-icon="keyboard"></span>
+        <div id="supported"></div>
+        <div class="spacer"></div>
+        <span>MKOD 0.3.0</span>
+      </div>
+    </div>
+    <div id="editor" hidden>
+      <aside>
+        <button id="home" class="brand plain" title="На экран подключения">
+          <img src="./mkod.svg" alt="" />MKOD
+        </button>
         <nav aria-label="Настройки">
-          <button data-tab="travel" aria-current="page">
+          <h3>Клавиатура</h3>
+          <button data-tab="travel" data-short="Ход" aria-current="page">
             <span data-icon="sliders"></span>Срабатывание
           </button>
-          <button data-tab="map"><span data-icon="keys"></span>Назначения</button>
-          <button data-tab="light"><span data-icon="sun"></span>Подсветка</button>
-          <button data-tab="test"><span data-icon="pulse"></span>Тест клавиш</button>
+          <button data-tab="map" data-short="Клавиши">
+            <span data-icon="keys"></span>Назначения
+          </button>
+          <button data-tab="light" data-short="Свет"><span data-icon="sun"></span>Подсветка</button>
+          <button data-tab="test" data-short="Тест">
+            <span data-icon="pulse"></span>Тест клавиш
+          </button>
+          <h3>Библиотека</h3>
+          <button data-tab="hub" data-short="Свитчи">
+            <span data-icon="cube"></span>Свитч-хаб <small id="hubCount"></small>
+          </button>
         </nav>
         <div class="spacer"></div>
-        <button id="profile" aria-haspopup="dialog">
-          <span data-icon="layers"></span><span></span><span data-icon="chevron"></span>
-        </button>
+        <button class="plain" id="help"><span data-icon="help"></span>Справка</button>
+        <button class="plain" id="exit"><span data-icon="exit"></span>Отключиться</button>
+      </aside>
+      <div class="workbench">
+        <header>
+          <div class="head">
+            <button id="device" class="plain" title="Выбрать клавиатуру" aria-haspopup="dialog">
+              <span id="model">Клавиатура</span><span data-icon="chevron"></span>
+            </button>
+            <div id="status" role="status"><i></i><span></span></div>
+            <div class="spacer"></div>
+            <button id="rate" title="Частота опроса" aria-haspopup="dialog">
+              <span data-icon="pulse"></span><span></span><span data-icon="chevron"></span>
+            </button>
+            <button id="profile" aria-haspopup="dialog">
+              <span data-icon="layers"></span><span></span><span data-icon="chevron"></span>
+            </button>
+            <button
+              class="plain square"
+              id="refresh"
+              aria-label="Обновить"
+              title="Обновить"
+            ></button>
+            <button
+              class="plain square"
+              id="mobileExit"
+              aria-label="Отключиться"
+              data-icon="exit"
+            ></button>
+          </div>
+        </header>
+        <main>
+          <div id="work">
+            <section class="stage" aria-label="Клавиатура">
+              <div id="keyboard">
+                <div id="o3c" aria-hidden="true" hidden>
+                  <div class="oled"><b>O3C</b><i></i><i></i><i></i></div>
+                  <div class="knob"></div>
+                </div>
+                <div id="matrix" role="group" aria-label="Выбор клавиш"></div>
+              </div>
+            </section>
+            <div class="toolbar" id="toolbar"></div>
+            <section id="panel" aria-label="Параметры"></section>
+          </div>
+          <section id="hub" hidden aria-label="Свитч-хаб">
+            <div class="hub-title">
+              <div>
+                <h1>Свитч-хаб</h1>
+                <p id="hubDesc"></p>
+              </div>
+              <button id="backToBoard"><span data-icon="keyboard"></span>К клавиатуре</button>
+            </div>
+            <div class="hub-filters">
+              <label class="search"
+                ><span data-icon="search"></span
+                ><input
+                  id="query"
+                  type="search"
+                  placeholder="Поиск свитча"
+                  aria-label="Поиск свитча"
+              /></label>
+              <select id="maker" aria-label="Производитель"></select>
+              <select id="length" aria-label="Ход свитча">
+                <option value="">Любой ход</option>
+                <option value="short">До 3,4 мм</option>
+                <option value="mid">От 3,4 до 3,6 мм</option>
+                <option value="long">От 3,6 мм</option>
+              </select>
+            </div>
+            <div class="hub-summary">
+              <span id="matches" role="status"></span
+              ><button id="clearFilters" class="plain">Сбросить фильтры</button>
+            </div>
+            <div id="cards"></div>
+          </section>
+          <footer>
+            <button id="details" class="plain" title="Информация об устройстве"></button>
+            <div class="spacer"></div>
+            <span id="changes"></span>
+            <button id="undo" class="plain"><span data-icon="undo"></span>Отменить</button>
+            <button id="save" class="primary"></button>
+          </footer>
+        </main>
       </div>
-      <section class="stage" aria-label="Клавиатура">
-        <div id="keyboard"><div id="matrix" role="group" aria-label="Выбор клавиш"></div></div>
-      </section>
-      <div class="toolbar" id="toolbar"></div>
-      <section id="panel" aria-label="Параметры"></section>
-      <footer>
-        <button id="details" class="plain" title="Информация об устройстве"></button>
-        <div class="spacer"></div>
-        <span id="changes"></span>
-        <button id="undo" class="plain"><span data-icon="undo"></span>Отменить</button>
-        <button id="save" class="primary"></button>
-      </footer>
-    </main>
-    <p id="loading">Загрузка MKOD…</p>
+    </div>
     <dialog id="modal" aria-labelledby="modal-title">
       <div>
         <h2 id="modal-title"></h2>

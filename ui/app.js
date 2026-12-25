@@ -1,5 +1,7 @@
 import * as bridge from "./bridge.js";
-import { icon, switchGraphic } from "./icons.js";
+import { icon } from "./icons.js";
+import { switchArt } from "./art.js";
+import { switches, fallback, styles, profileFor, presetTravel } from "./switches.js";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -8,7 +10,23 @@ const escapeHtml = (str) =>
     /[<>&"']/g,
     (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" })[c],
   );
-const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// serde_json::Value and editor-created objects can order the same fields differently.
+function equal(a, b) {
+  if (a === b) return true;
+  if (
+    !a ||
+    !b ||
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    Array.isArray(a) !== Array.isArray(b)
+  )
+    return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((k) => Object.hasOwn(b, k) && equal(a[k], b[k]))
+  );
+}
 const mm = (v) => (v / 1000).toFixed(v % 10 ? 3 : 2).replace(".", ",");
 const hex = (n) => n.toString(16).toUpperCase().padStart(4, "0");
 const rgbHex = (rgb) => "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
@@ -80,9 +98,9 @@ let catalog,
 let devices = [],
   scanning = false,
   rescan = false,
-  handled = "",
+  changingRate = false,
   scanError = "";
-const paused = new Set();
+
 let tab = "travel",
   selection = new Set(),
   messageTimer,
@@ -152,7 +170,7 @@ function guard(fn) {
   );
 }
 function lost(message) {
-  if (!online || locked) return;
+  if (!online || locked || changingRate) return;
   locked = true;
   capture++;
   if ($("#modal").open && !$("#usb")) close();
@@ -165,13 +183,14 @@ async function working(fn, mayWrite = false) {
   capture++;
   busy = true;
   document.body.classList.add("busy");
-  $("main").inert = $("header").inert = true;
+  $("#entry").inert = $("#editor").inert = true;
   bar();
   try {
     await fn();
   } catch (e) {
     if (online && e?.name !== "NotFoundError") locked = true;
     const text = errorText(e);
+    if (!draft) feedback("Проверьте подключение и повторите попытку.");
     dialog(
       mayWrite ? "Запись не подтверждена" : "Не удалось подключиться",
       `<p>${escapeHtml(text)}</p>${mayWrite ? "<p>Часть настроек могла измениться. Перечитайте профиль перед продолжением.</p>" : ""}<div class="dialog-buttons"><button id="dismiss">Закрыть</button></div>`,
@@ -180,18 +199,23 @@ async function working(fn, mayWrite = false) {
   } finally {
     busy = false;
     document.body.classList.remove("busy");
-    $("main").inert = $("header").inert = false;
+    $("#entry").inert = $("#editor").inert = false;
     bar();
     if (tab === "test" && isHardware()) monitor();
     if (rescan && !scanning) scanDevices();
   }
 }
-function load(state, real, keepSelection = false) {
+function load(state, real, keepSelection = false, source = null) {
+  if (real) restorePresets(state, source);
+  $("#entry").hidden = true;
+  $("#editor").hidden = false;
+  feedback();
   online = real;
   locked = false;
   saved = structuredClone(state);
   draft = structuredClone(state);
   if (!keepSelection) {
+    $("#toast").hidden = true;
     tab = "travel";
     drag = null;
     selection = new Set(draft.keys.flatMap((k, i) => (WASD.includes(k.original) ? [i] : [])));
@@ -228,23 +252,46 @@ function useDemo(board, profile = 0) {
       state.keys.forEach((k, i) => {
         k.code = data.keys[i].code;
         k.travel = data.keys[i].travel;
+        if (byId.has(data.keys[i].preset)) k.preset = data.keys[i].preset;
       });
       state.palette = data.palette;
       state.light = data.light;
+      if (state.rates.includes(data.hz)) state.hz = data.hz;
     }
   } catch {}
   load(state, false);
+}
+function feedback(message = "") {
+  setText("#loading", message);
+  $("#loading").hidden = !message;
+}
+function returnHome() {
+  close();
+  guard(() =>
+    working(async () => {
+      if (online) await bridge.disconnect();
+      online = locked = false;
+      draft = saved = undefined;
+      devices = [];
+      selection.clear();
+      tab = "travel";
+      delete document.body.dataset.tab;
+      $("#editor").hidden = true;
+      $("#entry").hidden = false;
+      $("#toast").hidden = true;
+      $("#matrix").replaceChildren();
+      $("#panel").replaceChildren();
+      $("#cards").replaceChildren();
+      feedback();
+      document.title = "MKOD — Подключение";
+      window.scrollTo(0, 0);
+    }),
+  );
 }
 function demo(board) {
   close();
   guard(() =>
     working(async () => {
-      // Removing one of several keyboards must not reconnect another one
-      // that the user explicitly left in demo mode.
-      paused.clear();
-      for (const { id } of devices) paused.add(id);
-      if (bridge.activeId !== null) paused.add(bridge.activeId);
-      handled = deviceSet();
       if (online) await bridge.disconnect();
       useDemo(board);
     }),
@@ -254,16 +301,103 @@ function connectDevice(choice) {
   close();
   return guard(() =>
     working(async () => {
-      handled = deviceSet();
+      if (!draft)
+        feedback(bridge.desktop ? "Поиск клавиатуры…" : "Выберите клавиатуру в окне браузера…");
+      if (bridge.desktop && !choice) {
+        devices = await bridge.list();
+        scanError = "";
+        if (devices.length !== 1) {
+          feedback(
+            devices.length
+              ? "Выберите клавиатуру."
+              : "Устройство не найдено. Проверьте USB и повторите попытку.",
+          );
+          if (devices.length || draft) chooseDevice();
+          return;
+        }
+        choice = devices[0];
+      }
       const data = await bridge.connect(choice);
-      if (!data) return;
-      paused.clear();
-      handled = "";
+      if (!data) {
+        if (!draft) feedback("Выбор отменён. Нажмите «Подключить», чтобы повторить.");
+        return;
+      }
       load(data, true);
       $("#toast").hidden = true;
-      if (!choice) rescan = true;
+      rescan = true;
     }),
   );
+}
+function chooseRate() {
+  if (locked || busy || !draft.rates.length) return;
+  if (changed()) return notify("Сначала сохраните или отмените правки профиля.", true);
+  dialog(
+    "Частота опроса",
+    `<p>${online ? "При смене частоты клавиатура может на несколько секунд отключиться от USB. MKOD проверит новое значение после подключения." : "Пробный режим. Частота изменится только в демопрофиле."}</p>` +
+      draft.rates
+        .map(
+          (hz) =>
+            `<button class="option" data-hz="${hz}" aria-current="${draft.hz === hz}">${icon("pulse")}${hz} Гц <small>${draft.hz === hz ? icon("check") : (1000 / hz).toLocaleString("ru") + " мс"}</small></button>`,
+        )
+        .join(""),
+  );
+  all("[data-hz]").forEach(
+    (button) =>
+      (button.onclick = () => {
+        const hz = +button.dataset.hz;
+        close();
+        if (hz === draft.hz) return;
+        if (!online) {
+          draft.hz = hz;
+          bar();
+          return;
+        }
+        confirmAction(
+          "Установить " + hz + " Гц?",
+          draft.board.name + ". Дождитесь повторного подключения по USB.",
+          "Изменить",
+          () => setRate(hz),
+        );
+      }),
+  );
+}
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function setRate(hz) {
+  return working(async () => {
+    const same = (d) => modelId(d.board) === modelId(draft.board);
+    const current = (await bridge.list()).filter(same);
+    if (current.length !== 1 || current[0].id !== bridge.activeId) {
+      notify("Для смены частоты оставьте подключённой одну клавиатуру этой модели.", true);
+      return;
+    }
+    changingRate = true;
+    try {
+      await bridge.run({ op: "rate", hz });
+      await bridge.disconnect();
+      await delay(950);
+      for (let i = 0; i < 10; i++) {
+        const found = (await bridge.list()).filter(same);
+        if (found.length > 1) break;
+        if (found.length === 1) {
+          let state;
+          try {
+            state = await bridge.connect(found[0]);
+          } catch {
+            break;
+          }
+          load(state, true, true);
+          rescan = true;
+          if (state.hz === hz) notify("Частота подтверждена · " + hz + " Гц");
+          else notify("Изменение не подтверждено. Клавиатура сообщает " + state.hz + " Гц.", true);
+          return;
+        }
+        await delay(650);
+      }
+      throw Error("Не удалось проверить частоту. Заново выберите клавиатуру в меню устройств.");
+    } finally {
+      changingRate = false;
+    }
+  }, true);
 }
 
 function deviceLabel(device) {
@@ -281,9 +415,9 @@ function usbOptions() {
     </button>`;
   });
   const hint = bridge.desktop
-    ? "Подключите поддерживаемую клавиатуру по USB. MKOD найдёт её автоматически."
+    ? "Подключите клавиатуру по USB и обновите список."
     : navigator.hid
-      ? "При первом подключении разрешите доступ к клавиатуре. Затем MKOD сможет находить её автоматически."
+      ? "Разрешите доступ к клавиатуре в окне браузера."
       : "Для доступа к USB откройте MKOD в Chrome или Edge через HTTPS или localhost.";
   panel.innerHTML =
     "<h3>Устройства USB</h3>" +
@@ -300,25 +434,28 @@ function usbOptions() {
   if ($("#webhid")) $("#webhid").onclick = () => connectDevice();
   if ($("#rescan")) $("#rescan").onclick = () => scanDevices();
 }
-function chooseDevice() {
+function chooseDevice(demoOnly = false) {
   const options = catalog
     .map(
       ({ board }, i) =>
-        `<button class="option" data-demo="${i}">${icon("keyboard", 21)}${escapeHtml(board.name)}<small>${!online && modelId(draft.board) === modelId(board) ? icon("check") : "Демо"}</small></button>`,
+        `<button class="option" data-demo="${i}">${icon("keyboard", 21)}${escapeHtml(board.name)}<small>${draft && !online && modelId(draft.board) === modelId(board) ? icon("check") : "Демо"}</small></button>`,
     )
     .join("");
   dialog(
-    "Клавиатура",
-    `<div id="usb"></div><h3>Деморежим</h3>${options}<p>${bridge.desktop ? "Демопрофили доступны до закрытия окна." : "В деморежиме изменения сохраняются только в этом браузере."}</p>`,
+    demoOnly ? "Деморежим" : "Клавиатура",
+    `${demoOnly ? "" : '<div id="usb"></div><h3>Деморежим</h3>'}${options}<p>${bridge.desktop ? "Демопрофили доступны до закрытия окна." : "В деморежиме изменения сохраняются только в этом браузере."}</p>`,
   );
   all("[data-demo]").forEach((btn) => (btn.onclick = () => demo(catalog[+btn.dataset.demo].board)));
-  usbOptions();
-  if (!scanning) scanDevices();
+  if (!demoOnly) {
+    usbOptions();
+    if (!scanning) scanDevices();
+  }
 }
 
 // One scan at a time. USB events arriving during a read/write are coalesced;
 // they must not replace an active session, a confirmation or unsaved edits.
 async function scanDevices() {
+  if (!draft && !($("#modal").open && $("#usb"))) return;
   if (!catalog || document.hidden || scanning || busy) {
     rescan = true;
     return;
@@ -336,29 +473,12 @@ async function scanDevices() {
     const updated = before !== deviceSet() || !!scanError;
     scanError = "";
     if (bridge.activeId !== null && !devices.some((d) => d.id === bridge.activeId)) {
-      lost("Клавиатура отключена. Ожидание подключения по USB.");
+      lost("Клавиатура отключена. Нажмите «Подключить» для повторного подключения.");
       await bridge.disconnect();
     }
     if (updated) {
       usbOptions();
       bar();
-    }
-    if (!devices.length) {
-      handled = "";
-      return;
-    }
-    if (bridge.activeId !== null || handled === deviceSet() || busy || document.hidden) return;
-    if (devices.every(({ id }) => paused.has(id))) return;
-    if (changed()) {
-      if (updated) notify("Клавиатура обнаружена. Несохранённые правки оставлены в редакторе.");
-      return;
-    }
-    if ($("#modal").open) return;
-    handled = deviceSet();
-    if (devices.length === 1) await connectDevice(devices[0]);
-    else {
-      if (!draft) useDemo(catalog[0].board);
-      chooseDevice();
     }
   } catch (e) {
     const message = errorText(e);
@@ -416,15 +536,25 @@ function save() {
           ? "Демопрофиль сохранён до закрытия окна"
           : "Демопрофиль сохранён в браузере",
       );
-      if (devices.length && handled !== deviceSet()) scanDevices();
     } catch {
       notify("Браузер запретил локальное сохранение.", true);
     }
     return;
   }
-  const keys = dirtyKeys().map(({ row, col, code, travel }) => ({ row, col, code, travel }));
+  const keys = dirtyKeys()
+    .filter((k) => {
+      const old = saved.keys.find((s) => s.row === k.row && s.col === k.col);
+      return k.code !== old.code || !equal(k.travel, old.travel);
+    })
+    .map(({ row, col, code, travel }) => ({ row, col, code, travel }));
   const light = !equal(draft.light, saved.light) ? draft.light : null;
   const palette = !equal(draft.palette, saved.palette) ? draft.palette : null;
+  if (!keys.length && !light && !palette) {
+    rememberPresets(draft, draft);
+    saved = structuredClone(draft);
+    render();
+    return notify("Пороги уже совпадают. Модель сохранена в редакторе.");
+  }
   const parts = [
     keys.length ? "Клавиш с изменениями: " + keys.length : "",
     light || palette ? "Подсветка" : "",
@@ -442,7 +572,7 @@ function save() {
           light,
           palette,
         });
-        load(result, true, true);
+        load(result, true, true, draft);
         notify("Изменения записаны и проверены");
       }, true),
   );
@@ -477,10 +607,12 @@ function bar() {
     busy ? "Обмен по USB…" : locked ? "Нет связи" : online ? "Подключено" : "Деморежим",
   );
   $("#status").className = busy ? "" : locked ? "offline" : online ? "online" : "";
-  $("#connect").className = isHardware() ? "secondary" : "primary";
-  $("#connect").innerHTML = isHardware()
-    ? icon("refresh", 16) + "Обновить"
-    : icon("plug", 18) + "Подключить";
+  $("#refresh").innerHTML = isHardware() ? icon("refresh", 18) : icon("plug", 18);
+  $("#refresh").title = isHardware() ? "Обновить" : "Подключить";
+  $("#refresh").setAttribute("aria-label", $("#refresh").title);
+  $("#rate").hidden = !draft.hz;
+  $("#rate").disabled = busy || locked || !draft.rates.length;
+  setText("#rate span:nth-child(2)", draft.hz + " Гц");
   $("#profile").disabled = busy || locked;
   $("#undo").disabled = !isDirty || busy;
   $("#save").disabled = !isDirty || busy || locked;
@@ -499,6 +631,9 @@ function bar() {
 
 function board() {
   const root = $("#matrix");
+  const pad = draft.board.protocol === "SayoV2";
+  $("#keyboard").classList.toggle("pad", pad);
+  $("#o3c").hidden = !pad;
   const width = Math.max(...draft.keys.map((k) => k.x + k.width));
   const height = Math.max(...draft.keys.map((k) => k.y + 4));
   $("#keyboard").classList.toggle("wide", height / width > 0.35);
@@ -531,7 +666,9 @@ function paint() {
     btn.classList.toggle("small", label(code).length > 4 && k.width <= 5);
     btn.lastChild.textContent = tab === "map" ? name : mm(value);
     btn.title =
-      name + " · " + mm(value) + " мм" + (k.original !== k.code ? " → " + label(k.code) : "");
+      name +
+      (draft.capabilities.actuation ? " · " + mm(value) + " мм" : "") +
+      (k.original !== k.code ? " → " + label(k.code) : "");
     if (tab === "light") {
       const c = hue ? "rgb(" + hue + ")" : "hsl(" + ((k.x * 6 + k.y * 3) % 360) + " 90% 60%)";
       btn.style.setProperty("--led", c);
@@ -702,7 +839,7 @@ function bindFields() {
         });
         if (id === "act") {
           setText(".scale span:nth-child(2)", "");
-          $("#stemPart").style.transform = "translateY(" + (v / range.max) * 7 + "px)";
+          $(".act .moving").style.transform = "translateY(" + (v / range.max) * 14 + "px)";
         }
       }
       paint();
@@ -748,6 +885,178 @@ function bindFields() {
       }),
   );
 }
+const byId = new Map(switches.map((sw) => [sw.id, sw]));
+function drawHero(sw) {
+  try {
+    if (sw) localStorage.setItem("mkod.illustration", sw.id);
+    else sw = byId.get(localStorage.getItem("mkod.illustration"));
+  } catch {}
+  $("#hero").innerHTML = switchArt(sw || fallback, "hero");
+}
+function activeSwitch(key) {
+  return (
+    byId.get(key?.preset) || switches.find((sw) => sw.axis && sw.axis === key?.axis) || fallback
+  );
+}
+// The model name is local metadata only. Invalidate it after any external
+// change to this key's reported switch, calibration range or thresholds.
+const presetKey = (state) => "mkod.presets." + modelId(state.board) + "." + state.profile;
+function rememberPresets(state, source) {
+  const labels = state.keys.map((k, i) => {
+    const id = source.keys[i].preset;
+    return byId.has(id) && equal(source.keys[i].travel, k.travel)
+      ? [k.axis, k.range, k.travel, id]
+      : null;
+  });
+  try {
+    localStorage.setItem(presetKey(state), JSON.stringify(labels));
+  } catch {}
+  return labels;
+}
+function restorePresets(state, source) {
+  try {
+    const labels = source
+      ? rememberPresets(state, source)
+      : JSON.parse(localStorage.getItem(presetKey(state)));
+    state.keys.forEach((k, i) => {
+      const entry = labels?.[i];
+      if (entry && byId.has(entry[3]) && equal(entry.slice(0, 3), [k.axis, k.range, k.travel]))
+        k.preset = entry[3];
+    });
+  } catch {}
+}
+function openHub() {
+  tab = "hub";
+  render();
+  window.scrollTo(0, 0);
+}
+function backToBoard() {
+  tab = draft.capabilities.actuation ? "travel" : "map";
+  render();
+  window.scrollTo(0, 0);
+}
+function drawHub() {
+  const query = $("#query").value.trim().toLowerCase();
+  const maker = $("#maker").value,
+    length = $("#length").value;
+  const match = switches.filter(
+    (sw) =>
+      (!maker || sw.brand === maker) &&
+      query.split(/\s+/).every((part) => sw.id.toLowerCase().includes(part)) &&
+      (!length || length === (sw.travel < 3400 ? "short" : sw.travel < 3600 ? "mid" : "long")),
+  );
+  const active = new Set(selected().map((k) => activeSwitch(k).id));
+  setText(
+    "#hubDesc",
+    draft.capabilities.actuation
+      ? "Выберите модель, чтобы настроить порог срабатывания и Rapid Trigger."
+      : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
+  );
+  setText("#matches", `Найдено ${match.length} из ${switches.length}`);
+  $("#clearFilters").hidden = !(query || maker || length);
+  $("#cards").innerHTML =
+    match
+      .map(
+        (
+          sw,
+          i,
+        ) => `<button class="tile-card" data-sw="${i}" aria-pressed="${active.has(sw.id)}" style="--tint:${sw.stem}">
+    <div class="sample">${switchArt(sw)}${active.has(sw.id) ? icon("check") : ""}</div>
+    <small>${escapeHtml(sw.brand)}</small><b>${escapeHtml(sw.name)}</b>
+    <div class="spec"><span>${mm(sw.travel)} мм</span><span>${styles[sw.style].name}</span></div>
+    </button>`,
+      )
+      .join("") ||
+    '<div class="empty"><h2>Свитчи не найдены</h2><span>Попробуйте другой запрос или сбросьте фильтры.</span></div>';
+  all("[data-sw]").forEach((btn) => (btn.onclick = () => switchDialog(match[+btn.dataset.sw])));
+}
+function initHub() {
+  setText("#hubCount", switches.length);
+  $("#maker").innerHTML =
+    '<option value="">Все производители</option>' +
+    [...new Set(switches.map((s) => s.brand))]
+      .sort()
+      .map((b) => `<option>${escapeHtml(b)}</option>`)
+      .join("");
+  $("#maker").onchange = $("#length").onchange = $("#query").oninput = drawHub;
+  $("#clearFilters").onclick = () => {
+    $("#maker").value = $("#length").value = $("#query").value = "";
+    drawHub();
+  };
+  $("#backToBoard").onclick = backToBoard;
+}
+function switchDialog(sw) {
+  const canApply = draft.capabilities.actuation && !locked;
+  const intro = `<div class="preview" style="--tint:${sw.stem}">${switchArt(sw, "detail")}<div><small>Справочный ход</small><strong>${mm(sw.travel)} мм</strong><small>Профиль MKOD · ${styles[sw.style].name}</small></div></div>`;
+  const note =
+    "<p>Профиль задаёт пороги в пределах калибровки клавиатуры. Физическую совместимость свитча проверьте отдельно.</p>";
+  dialog(
+    sw.brand + " " + sw.name,
+    intro +
+      (!canApply
+        ? "<p>Для этого устройства доступен только просмотр. Настройки срабатывания недоступны.</p>"
+        : `<div class="preset-fields"><label>Клавиши<select id="scope"><option value="all">Все клавиши (${draft.keys.length})</option><option value="selected" ${!selection.size ? "disabled" : ""}>Выбранные (${selection.size})</option></select></label>
+    <label>Профиль<select id="presetMode">${styles.map((p, i) => `<option value="${i}" ${i === sw.style ? "selected" : ""}>${p.name}</option>`).join("")}</select></label>
+    <label>Срабатывание, мм<input type="number" inputmode="decimal" id="presetPress" step="${draft.step / 1000}" min="${draft.step / 1000}"></label>
+    <p id="limits"></p></div><div id="summary"></div>${note}
+    <div class="dialog-buttons"><button id="cancelPreset">Назад</button><button id="setPreset" class="primary">В редактор ${icon("right", 16)}</button></div>`),
+  );
+  if (!canApply) return;
+  const mode = $("#presetMode"),
+    press = $("#presetPress"),
+    scope = $("#scope"),
+    submit = $("#setPreset");
+  const targets = () => (scope.value === "all" ? draft.keys : selected());
+  const profile = () => profileFor(sw, +mode.value);
+  function preview() {
+    const keys = targets();
+    const limit = Math.min(...keys.map((k) => k.range));
+    const value = press.valueAsNumber * 1000;
+    press.max = limit / 1000;
+    submit.disabled = true;
+    setText("#limits", "Ход клавиш до " + mm(limit) + " мм");
+    try {
+      if (!Number.isFinite(value) || !press.validity.valid)
+        throw Error("Укажите порог с шагом " + mm(draft.step) + " мм.");
+      const t = presetTravel({ ...profile(), press: value }, limit, draft.step);
+      setText(
+        "#summary",
+        `Rapid Trigger · ${t.mode ? mm(t.down) + " / " + mm(t.up) + " мм" : "выкл."}   ·   Мёртвые зоны · ${mm(t.top)} / ${mm(t.bottom)} мм`,
+      );
+      submit.disabled = false;
+      return t;
+    } catch (e) {
+      setText("#summary", errorText(e));
+    }
+  }
+  mode.onchange = () => {
+    setText(".preview small:last-child", "Профиль MKOD · " + profile().name);
+    press.value = (Math.round(profile().press / draft.step) * draft.step) / 1000;
+    preview();
+  };
+  scope.onchange = press.oninput = preview;
+  $("#cancelPreset").onclick = close;
+  submit.onclick = () => {
+    const travel = preview();
+    if (!travel || locked) return;
+    drawHero(sw);
+    const keys = targets();
+    for (const k of keys) {
+      k.preset = sw.id;
+      k.travel = { ...travel };
+    }
+    if (scope.value === "all") selection = new Set(draft.keys.map((_, i) => i));
+    close();
+    backToBoard();
+    notify(
+      online
+        ? "Проверьте настройки и нажмите «Применить» для записи."
+        : "Профиль добавлен в деморежиме.",
+    );
+  };
+  mode.onchange();
+}
+
 function travelPanel() {
   const keys = selected();
   if (!keys.length) {
@@ -755,11 +1064,17 @@ function travelPanel() {
       `<div class="empty">${icon("select", 32)}<h2>Выберите клавиши для настройки</h2><span>Нажмите на клавишу или проведите по нескольким с зажатой кнопкой мыши.</span></div>`;
     return;
   }
+  const first = activeSwitch(keys[0]);
+  const sw = keys.some((k) => activeSwitch(k).id !== first.id)
+    ? { ...fallback, name: "Разные модели" }
+    : first;
   const rt = keys.every((k) => k.travel.mode > 0);
   const mixed = !rt && keys.some((k) => k.travel.mode);
   $("#panel").innerHTML = `
     <article class="act">${cardHead("stroke", "Точка срабатывания", infoBtn("act"))}
-      ${switchGraphic()}
+      <button id="currentSwitch" class="plain" style="--tint:${sw.stem}" title="Открыть свитч-хаб">
+      ${switchArt(sw, "detail", getValue(keys[0], "act") / keys[0].range)}
+      <span><small>${sw.brand || "Свитч-хаб"}</small>${escapeHtml(sw.name)}</span>${icon("right", 15)}</button>
       ${field("act", "Точка срабатывания", { big: true })}
     </article>
     <article>${cardHead("trigger", "Rapid Trigger", infoBtn("rt") + switchButton("rapid", rt ? "true" : mixed ? "mixed" : "false", "Rapid Trigger"))}
@@ -770,6 +1085,7 @@ function travelPanel() {
       ${field("top", "Верхняя")}
       ${field("bottom", "Нижняя")}
     </article>`;
+  $("#currentSwitch").onclick = openHub;
   const { rapidTrigger, intervalTrigger, deadZones } = draft.capabilities;
   $("#rapid").closest("article").hidden = !rapidTrigger;
   $("#n-top").closest("article").hidden = !deadZones;
@@ -814,7 +1130,7 @@ function travelPanel() {
 
 function mapPanel() {
   const key = selected()[0];
-  const lockedFn = key.original === 61697 || key.code === 61697;
+  const lockedFn = !key.mappable || key.original === 61697 || key.code === 61697;
   const groups = [
     ["Буквы и цифры", [...Array(36)].map((_, i) => i + 4)],
     [
@@ -831,7 +1147,9 @@ function mapPanel() {
     <button id="factory" ${lockedFn || key.code === key.original ? "disabled" : ""}>${icon("undo", 16)}По умолчанию</button></article>
     <article class="map-options">${
       lockedFn
-        ? "Клавиша Fn защищена от переназначения."
+        ? key.mappable
+          ? "Клавиша Fn защищена от переназначения."
+          : "Сложное назначение защищено от перезаписи."
         : groups
             .map(
               ([title, keys]) =>
@@ -896,19 +1214,23 @@ function lightPanel() {
   bindFields();
 }
 function showDepth(values) {
+  const display = draft.board.protocol === "SayoV2" ? String : mm;
   const depth = Math.max(...values);
   const index = values.indexOf(depth);
   peak = Math.max(peak, depth);
   all(".key").forEach((b, i) => {
     const t = draft.keys[i].travel;
     b.classList.toggle("pressed", values[i] > 0);
-    b.classList.toggle("full", values[i] >= (t.mode ? t.first : t.press));
+    b.classList.toggle(
+      "full",
+      draft.capabilities.actuation ? values[i] >= (t.mode ? t.first : t.press) : values[i] > 0,
+    );
     b.style.setProperty("--depth", Math.min(100, (values[i] * 100) / draft.keys[i].range) + "%");
-    b.lastChild.textContent = mm(values[i]);
+    b.lastChild.textContent = display(values[i]);
   });
   if (depth) setText("#last", label(draft.keys[index].original));
-  setText("#current", mm(depth));
-  setText("#peak", mm(peak));
+  setText("#current", display(depth));
+  setText("#peak", display(peak));
   $("#gauge").style.width = Math.min(100, (depth * 100) / draft.keys[index].range) + "%";
 }
 async function monitor() {
@@ -934,10 +1256,13 @@ async function monitor() {
 }
 function testPanel() {
   peak = 0;
+  const raw = draft.board.protocol === "SayoV2";
+  const unit = raw ? "отсч." : "мм";
   $("#panel").innerHTML = `
     <article>${cardHead("keyboard", "Последняя клавиша")}<strong class="reading" id="last">—</strong></article>
-    <article>${cardHead("pulse", "Текущий ход")}<strong class="reading"><span id="current">0,00</span> <small>мм</small></strong><div class="meter"><i id="gauge"></i></div></article>
-    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">0,00</span> <small>мм</small></strong></article>`;
+    <article>${cardHead("pulse", raw ? "Сигнал датчика" : "Текущий ход")}<strong class="reading"><span id="current">0</span> <small>${unit}</small></strong><div class="meter"><i id="gauge"></i></div></article>
+    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">0</span> <small>${unit}</small></strong></article>`;
+  showDepth(draft.keys.map(() => 0));
   if (isHardware() && !busy) monitor();
 }
 matrix.addEventListener("pointerdown", (event) => {
@@ -968,52 +1293,66 @@ function controls() {
 function render() {
   capture++;
   const c = draft.capabilities;
-  const tabs = { travel: c.actuation, map: c.remap, light: c.lighting, test: c.liveDepth };
+  const tabs = {
+    travel: c.actuation,
+    map: c.remap,
+    light: c.lighting,
+    test: c.liveDepth,
+    hub: true,
+  };
   if (!tabs[tab]) tab = Object.keys(tabs).find((key) => tabs[key]);
   if (tab === "map" && selection.size !== 1)
     selection = new Set([selection.values().next().value ?? 0]);
   document.body.dataset.tab = tab;
-  all("[data-tab]").forEach((b) => {
+  all("nav [data-tab]").forEach((b) => {
     b.hidden = !tabs[b.dataset.tab];
     if (b.dataset.tab === tab) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
   });
+  $("#hub").hidden = tab !== "hub";
+  $("#work").hidden = tab === "hub";
+  if (tab === "hub") {
+    drawHub();
+    bar();
+    return;
+  }
   board();
   controls();
   bar();
 }
-all("[data-tab]").forEach(
+all("nav [data-tab]").forEach(
   (b) =>
     (b.onclick = () => {
       if (b.hidden || tab === b.dataset.tab) return;
       tab = b.dataset.tab;
+      window.scrollTo(0, 0);
       if (tab === "map") selection = new Set([selection.values().next().value ?? 0]);
       render();
     }),
 );
-$("#device").onclick = chooseDevice;
-$("#connect").onclick = () => {
-  if (isHardware()) return refresh();
-  if (devices.length === 1 && !scanError) return connectDevice(devices[0]);
-  if (bridge.desktop || devices.length > 1 || !navigator.hid) return chooseDevice();
-  connectDevice();
-};
+$("#device").onclick = () => chooseDevice();
+$("#connect").onclick = () => connectDevice();
+$("#tryDemo").onclick = () => chooseDevice(true);
+$("#home").onclick = $("#mobileExit").onclick = $("#exit").onclick = returnHome;
+$("#rate").onclick = chooseRate;
+$("#refresh").onclick = () => (isHardware() ? refresh() : connectDevice());
 $("#profile").onclick = chooseProfile;
 $("#undo").onclick = () => {
   draft = structuredClone(saved);
   render();
-  if (devices.length && handled !== deviceSet() && bridge.activeId === null) scanDevices();
 };
 $("#save").onclick = save;
-$("#help").onclick = () =>
+$("#introHelp").onclick = $("#help").onclick = () =>
   dialog(
     "Справка MKOD",
     `
   <h3>Подключение</h3>
-  <p>Подключите клавиатуру кабелем и закройте другие конфигураторы. ${bridge.desktop ? "" : "При первом подключении нажмите «Подключить» и разрешите доступ по USB. "}MKOD определит производителя, модель и доступные настройки. Если подключено несколько клавиатур, выберите нужную в верхнем меню.</p>
+  <p>Подключите клавиатуру кабелем и закройте другие конфигураторы. ${bridge.desktop ? "" : "Нажмите «Подключить» и разрешите доступ в окне Chrome или Edge. "}MKOD определит производителя, модель и доступные настройки. Если подключено несколько клавиатур, выберите нужную в верхнем меню.</p>
   <h3>Настройка</h3>
   <p>Щелчок добавляет клавишу к выбору или снимает её. Для группы проведите по клавишам с зажатой кнопкой. Щёлкните число, чтобы ввести точное значение в миллиметрах.</p>
   <p>Кнопка «Применить» записывает изменения в активный профиль. В деморежиме кнопка «Сохранить» меняет только локальную копию.</p>
+  <h3>Магнитные свитчи</h3><p>В свитч-хабе выберите модель и профиль. Проверьте пороги в редакторе и примените их. Настройки не меняют калибровку. Выбранное название хранится локально.</p>
+  <p>Для SayoDevice O3C доступны простые назначения FN0 и тест трёх датчиков. Настройки хода, подсветки и частоты пока недоступны.</p>
   <h3>Быстрые действия</h3><p>Ctrl + A — все клавиши. Ctrl + S — сохранить. Esc — закрыть окно.</p>`,
   );
 $("#details").onclick = () => {
@@ -1029,24 +1368,16 @@ $("#details").onclick = () => {
       ${
         online
           ? `<dt>Прошивка</dt><dd>${draft.firmware}</dd>
-      <dt>Шаг настройки</dt><dd>${mm(draft.step)} мм</dd>`
+      ${draft.capabilities.actuation ? `<dt>Шаг настройки</dt><dd>${mm(draft.step)} мм</dd>` : ""}`
           : ""
       }
     </dl>
-    <p>MKOD 0.2.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.3.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
-  if (online) $("#disconnect").onclick = () => demo(b);
+  if (online) $("#disconnect").onclick = returnHome;
 };
 $("#modal").addEventListener("close", () => {
-  if (
-    !busy &&
-    !$("#modal").open &&
-    devices.length &&
-    handled !== deviceSet() &&
-    bridge.activeId === null
-  )
-    scanDevices();
   if (tab === "test" && isHardware() && !busy) monitor();
 });
 document.addEventListener("visibilitychange", () => {
@@ -1077,14 +1408,19 @@ window.addEventListener("beforeunload", (e) => {
 });
 async function start() {
   all("[data-icon]").forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
-  $("header").inert = true;
+  drawHero();
+  initHub();
   catalog = await bridge.init(lost, scanDevices);
-  setText("#loading", "Поиск клавиатуры…");
-  await scanDevices();
-  if (!draft) useDemo(catalog[0].board);
-  $("header").inert = false;
-  $("#loading").hidden = true;
-  $("main").hidden = false;
+  $("#supported").innerHTML = catalog
+    .map((s) => `<span>${escapeHtml(s.board.name)}</span>`)
+    .join("");
+  if (bridge.desktop)
+    setText(
+      "#introText",
+      "Подключите устройство по USB и нажмите «Подключить». MKOD определит модель и прочитает настройки.",
+    );
+  feedback();
+  $("#connect").disabled = $("#tryDemo").disabled = false;
   if (bridge.desktop)
     setInterval(() => {
       if (!document.hidden && !busy && !scanning) scanDevices();
