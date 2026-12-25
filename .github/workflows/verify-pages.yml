@@ -1,0 +1,47 @@
+name: Check live MKOD site
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-pages.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      SITE: https://tyan04kaaa.github.io/MKOD/
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Download public files and check the Wasm media type
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for f in index.html app.js bridge.js icons.js style.css mkod.js mkod_bg.wasm mkod.svg manrope.woff2 manrope-ru.woff2 OFL.txt; do
+            url="${SITE}${f}"
+            if [[ "$f" == index.html ]]; then url="$SITE"; fi
+            mime=$(curl -fsSL --proto '=https' --retry 3 --max-time 20 -w '%{content_type}' "$url" -o "dist/$f")
+            test -s "dist/$f"
+            echo "$f  $mime"
+            if [[ "$f" == mkod_bg.wasm ]]; then [[ "$mime" == application/wasm* ]]; fi
+          done
+          sha256sum dist/*
+      - name: Test both devices against the published WebHID code
+        run: node tests/web.mjs
+      - name: Open the public URL in headless Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          google-chrome --headless --disable-gpu --user-data-dir="$RUNNER_TEMP/mkod-profile" \
+            --virtual-time-budget=12000 --dump-dom "$SITE" > "$RUNNER_TEMP/site.html"
+          grep -Fq 'Everglide SU66 Max' "$RUNNER_TEMP/site.html"
+          test "$(grep -o 'data-index="[0-9]*"' "$RUNNER_TEMP/site.html" | wc -l)" -eq 66
