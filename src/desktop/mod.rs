@@ -19,8 +19,8 @@ pub fn start() -> Result<()> {
         if boards.is_empty() {
             return Err("Поддерживаемые устройства не найдены.".into());
         }
-        for (idx, board) in boards.into_iter().enumerate() {
-            let state = devices.connect(idx)?;
+        for hid::Choice { id, board } in boards {
+            let state = devices.connect(id)?;
             println!(
                 "{} [{:04X}:{:04X}] · {} · USB {} Гц · {} клавиш · профиль {}/{} · прошивка {}",
                 board.name,
@@ -33,8 +33,8 @@ pub fn start() -> Result<()> {
                 state["profiles"].as_array().unwrap().len(),
                 state["firmware"].as_str().unwrap_or_default()
             );
-            let live = devices.run(Command::Depth)?;
-            if devices.run(Command::Read)? != state {
+            let live = devices.run(id, Command::Depth)?;
+            if devices.run(id, Command::Read)? != state {
                 return Err("Данные изменились.".into());
             }
             println!(
@@ -117,19 +117,27 @@ fn open_window(url: &str) {
 
 fn dispatch(devices: &mut Devices, body: &str) -> Result<Value> {
     let request: Value = serde_json::from_str(body).map_err(|_| "Некорректный запрос.")?;
+    let device_id = || {
+        request["id"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("Выберите устройство.")
+    };
     match request["op"].as_str().unwrap_or_default() {
         "catalog" => Ok(json!(MODELS.map(preview))),
         "list" => Ok(json!(devices.list()?)),
-        "connect" => {
-            devices.connect(request["index"].as_u64().ok_or("Выберите устройство.")? as usize)
-        }
+        "connect" => devices.connect(device_id()?),
         "disconnect" => {
             devices.disconnect();
             Ok(Value::Null)
         }
         "ping" => Ok(Value::Null),
-        "attached" => Ok(json!(devices.attached()?)),
-        _ => devices.run(serde_json::from_value(request).map_err(|_| "Неизвестная команда MKOD.")?),
+        "run" => devices.run(
+            device_id()?,
+            serde_json::from_value(request["command"].clone())
+                .map_err(|_| "Неизвестная команда MKOD.")?,
+        ),
+        _ => Err("Неизвестная команда MKOD.".into()),
     }
 }
 

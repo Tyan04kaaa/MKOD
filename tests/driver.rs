@@ -40,6 +40,21 @@ fn physical_layouts() {
 
 #[test]
 fn filter_by_revision_and_collection() {
+    for board in MODELS {
+        assert_eq!(
+            board.name,
+            format!("{} {}", board.manufacturer, board.model)
+        );
+        assert_eq!(
+            model(
+                board.vendor_id,
+                board.product_id,
+                board.usage_page,
+                board.usage
+            ),
+            Some(board)
+        );
+    }
     assert_eq!(model(0x1ca6, 0x3007, 0xffb0, 1), Some(MODELS[1]));
     assert_eq!(model(0x1ca6, 0x3009, 0xffb0, 1), Some(MODELS[0]));
     for (vid, pid, page, usage) in [
@@ -56,6 +71,8 @@ fn filter_by_revision_and_collection() {
 type Frame = [u8; 64];
 struct Memory {
     board: u32,
+    minor: u8,
+    effects: u8,
     boot: bool,
     profile: u8,
     sensors: BTreeMap<(u8, u8), Frame>,
@@ -81,6 +98,8 @@ fn fixture(board: Board) -> (Session<Stub>, Stub) {
     light[4..10].copy_from_slice(&[3, 0, 80, 60, 0, 6]);
     let live = Stub(Rc::new(RefCell::new(Memory {
         board: board.board_id,
+        minor: 3,
+        effects: 20,
         boot: false,
         profile: 1,
         sensors: board
@@ -121,7 +140,7 @@ impl Transport for Stub {
             }
             [1, 1, ..] => {
                 a[2] = 1;
-                a[3] = 3;
+                a[3] = dev.minor;
             }
             [2, 3, 0, ..] => a[3] = 4,
             [2, 3, 1, ..] => a[3] = dev.profile,
@@ -130,8 +149,8 @@ impl Transport for Stub {
             [2, 5, 1, ..] => a[3] = 0,
             [2, 12, 0, ..] => a[3] = 1,
             [2, 8, 0, ..] => {
-                a[3] = 1;
-                a[5] = 20;
+                a[3] = u8::from(dev.effects > 0);
+                a[5] = dev.effects;
             }
             [3, 5, r, ..] => {
                 for &(row, c) in dev.codes.keys() {
@@ -206,6 +225,10 @@ fn read_sensors_and_profiles() {
     for (b, count) in MODELS.into_iter().zip([66, 81]) {
         let (mut s, dev) = fixture(b);
         let view = run(&mut s, json!({"op":"read"})).unwrap();
+        assert_eq!(view["board"]["manufacturer"], b.manufacturer);
+        assert_eq!(view["board"]["model"], b.model);
+        assert_eq!(view["capabilities"]["intervalTrigger"], true);
+        assert_eq!(view["capabilities"]["lighting"], true);
         let keys = view["keys"].as_array().unwrap();
         assert_eq!(keys.len(), count);
         let w = keys.iter().position(|k| k["original"] == 26).unwrap();
@@ -221,6 +244,27 @@ fn read_sensors_and_profiles() {
         assert_eq!(next["profile"], 3);
         assert_eq!(writes(&dev).len(), 1);
     }
+}
+
+#[test]
+fn adapts_to_older_firmware_and_missing_lighting_zone() {
+    let (mut s, dev) = fixture(MODELS[1]);
+    dev.0.borrow_mut().minor = 2;
+    dev.0.borrow_mut().effects = 0;
+    let view = run(&mut s, json!({"op":"read"})).unwrap();
+    assert_eq!(view["capabilities"]["intervalTrigger"], false);
+    assert_eq!(view["capabilities"]["lighting"], false);
+    assert_eq!(view["capabilities"]["rapidTrigger"], true);
+    let mut request = apply(json!([]));
+    request["light"] = view["light"].clone();
+    request["light"]["power"] = json!(1);
+    assert!(run(&mut s, request).is_err());
+    run(&mut s, json!({"op":"read"})).unwrap();
+    let mut key = change();
+    key["travel"]["mode"] = json!(2);
+    assert!(run(&mut s, apply(json!([key]))).is_err());
+    assert!(!dev.0.borrow().sent.iter().any(|frame| frame[0] == 5));
+    assert!(writes(&dev).is_empty());
 }
 
 #[test]

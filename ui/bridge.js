@@ -3,14 +3,18 @@
 const local = location.hostname === "127.0.0.1";
 const token =
   local &&
-  (new URLSearchParams(location.hash.slice(1)).get("mkod") || sessionStorage.getItem("mkod-session"));
+  (new URLSearchParams(location.hash.slice(1)).get("mkod") ||
+    sessionStorage.getItem("mkod-session"));
 export const desktop = !!token;
 if (desktop) {
   sessionStorage.setItem("mkod-session", token);
   history.replaceState(null, "", location.pathname);
 }
 
-let wasm, keyboard, usb, models, lost;
+let wasm, keyboard, usb, models;
+export let activeId = null;
+const webIds = new WeakMap();
+let nextId = 0;
 let tail = Promise.resolve();
 function serial(task) {
   const run = tail.then(task, task);
@@ -30,12 +34,13 @@ async function native(data) {
   return msg.data;
 }
 
-export async function init(onLost) {
-  lost = onLost;
+export async function init(onLost, onChange = () => {}) {
   if (desktop) {
     setInterval(
       () =>
-        native({ op: "ping" }).catch(() => lost("Связь с MKOD потеряна. Запустите приложение заново.")),
+        native({ op: "ping" }).catch(() =>
+          onLost("Связь с MKOD потеряна. Запустите приложение заново."),
+        ),
       30000,
     );
     models = await native({ op: "catalog" });
@@ -43,15 +48,41 @@ export async function init(onLost) {
     wasm = await import("./mkod.js");
     await wasm.default();
     models = JSON.parse(wasm.catalog());
-    navigator.hid?.addEventListener("disconnect", (event) => {
-      if (event.device === usb) lost("Клавиатура отключена. Проверьте соединение USB.");
+    navigator.hid?.addEventListener("connect", ({ device }) => {
+      if (match(device)) onChange();
+    });
+    navigator.hid?.addEventListener("disconnect", ({ device }) => {
+      if (!webIds.delete(device)) return;
+      if (device === usb) {
+        activeId = null;
+        disconnect();
+        onLost("Клавиатура отключена. Проверьте соединение USB.");
+      }
+      onChange();
     });
   }
   return models;
 }
 
-export const attached = () => serial(() => native({ op: "attached" }));
-export const list = () => serial(() => native({ op: "list" }));
+function candidate(device) {
+  const board = match(device);
+  if (!board) return null;
+  if (!webIds.has(device)) webIds.set(device, ++nextId);
+  return { id: webIds.get(device), board, device };
+}
+
+// Enumeration must never open the browser's permission picker. Device objects
+// are local handles, retained only for the current USB connection.
+export const list = () =>
+  serial(async () => {
+    if (desktop) return native({ op: "list" });
+    if (!navigator.hid?.getDevices) return [];
+    const devices = await navigator.hid.getDevices();
+    return [...new Set(devices)]
+      .map(candidate)
+      .filter(Boolean)
+      .sort((a, b) => a.id - b.id);
+  });
 
 function exchange(device, id, message) {
   return new Promise((resolve, reject) => {
@@ -86,11 +117,12 @@ function match(device) {
       (b) =>
         b.vendorId === device.vendorId &&
         b.productId === device.productId &&
-        device.collections.some((c) => c.usagePage === b.usagePage && c.usage === b.usage),
+        device.collections?.some((c) => c.usagePage === b.usagePage && c.usage === b.usage),
     );
 }
 
 async function closeDevice() {
+  activeId = null;
   if (desktop) return native({ op: "disconnect" });
   keyboard?.free();
   keyboard = undefined;
@@ -100,8 +132,7 @@ async function closeDevice() {
 }
 export const disconnect = () => serial(closeDevice);
 
-export async function connect(index) {
-  if (desktop) return serial(() => native({ op: "connect", index }));
+async function requestAccess() {
   if (!navigator.hid)
     throw new Error("Нужен Chrome или Edge с WebHID. Откройте MKOD через HTTPS или localhost.");
   const filters = models.map(({ board: { vendorId, productId, usagePage, usage } }) => ({
@@ -110,20 +141,41 @@ export async function connect(index) {
     usagePage,
     usage,
   }));
-  const devices = await navigator.hid.requestDevice({ filters });
+  const devices = await navigator.hid.requestDevice({ filters }).catch((error) => {
+    if (error.name === "NotFoundError") return [];
+    throw error;
+  });
   if (!devices.length) return null;
   const device = devices.find(match);
   if (!device) throw new Error("Не найден интерфейс настройки этой клавиатуры.");
+  return candidate(device);
+}
+
+export async function connect(choice) {
+  if (desktop)
+    return serial(async () => {
+      const state = await native({ op: "connect", id: choice.id });
+      activeId = choice.id;
+      return state;
+    });
+  // Only an explicit click without a known device requests new permission.
+  const selected = choice ?? (await requestAccess());
+  if (!selected) return null;
   return serial(async () => {
+    const { device, id } = selected;
     const b = match(device);
+    if (!b || webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
     await closeDevice();
     try {
-      await device.open();
       usb = device;
+      await device.open();
       keyboard = new wasm.Keyboard(b.vendorId, b.productId, b.usagePage, b.usage, (id, msg) =>
         exchange(device, id, msg),
       );
-      return JSON.parse(await keyboard.run('{"op":"read"}'));
+      const state = JSON.parse(await keyboard.run('{"op":"read"}'));
+      if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
+      activeId = id;
+      return state;
     } catch (error) {
       await closeDevice();
       throw error;
@@ -131,9 +183,13 @@ export async function connect(index) {
   });
 }
 
-export const run = (command) =>
-  serial(async () => {
-    if (desktop) return native(command);
-    if (!keyboard) throw new Error("Устройство отключено.");
-    return JSON.parse(await keyboard.run(JSON.stringify(command)));
+export function run(command) {
+  const id = activeId;
+  return serial(async () => {
+    if (id === null || id !== activeId) throw new Error("Устройство отключено.");
+    if (desktop) return native({ op: "run", id, command });
+    const data = await keyboard.run(JSON.stringify(command));
+    if (id !== activeId) throw new Error("Устройство отключено.");
+    return JSON.parse(data);
   });
+}

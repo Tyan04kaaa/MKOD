@@ -30,10 +30,21 @@ impl Transport for Native {
     }
 }
 
-#[derive(Default)]
-pub struct Devices {
-    choices: Vec<(Board, DeviceInfo)>,
-    current: Option<(DeviceInfo, Session<Native>)>,
+/// Only an opaque, process-local handle and the catalogue entry go to the UI.
+/// A list index is unsafe here: plugging a second device can reorder the list.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct Choice {
+    pub id: u32,
+    pub board: Board,
+}
+
+#[derive(PartialEq, Eq)]
+struct Endpoint {
+    board: Board,
+    path: std::ffi::CString,
+    serial: Option<String>,
+    #[cfg(target_os = "linux")]
+    inode: u64,
 }
 
 fn identify(info: &DeviceInfo) -> Option<Board> {
@@ -45,57 +56,143 @@ fn identify(info: &DeviceInfo) -> Option<Board> {
     )
 }
 
+impl Endpoint {
+    fn from_info(info: &DeviceInfo) -> Option<Self> {
+        let board = identify(info)?;
+        #[cfg(target_os = "linux")]
+        let inode = {
+            // Even a very quick unplug/replug may reuse /dev/hidrawN.
+            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+            let path = std::ffi::OsStr::from_bytes(info.path().to_bytes());
+            std::fs::metadata(path).ok()?.ino()
+        };
+        Some(Self {
+            board,
+            path: info.path().to_owned(),
+            serial: info.serial_number().map(str::to_owned),
+            #[cfg(target_os = "linux")]
+            inode,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Devices {
+    next_id: u32,
+    choices: Vec<(u32, Endpoint)>,
+    current: Option<(u32, Session<Native>)>,
+}
+
 impl Devices {
-    pub fn list(&mut self) -> Result<Vec<Board>> {
-        let api = HidApi::new().map_err(|e| e.to_string())?;
-        self.choices = api
-            .device_list()
-            .filter_map(|device| Some((identify(device)?, device.clone())))
-            .collect();
-        Ok(self.choices.iter().map(|x| x.0).collect())
+    fn update(&mut self, endpoints: impl Iterator<Item = Endpoint>) -> Vec<Choice> {
+        let mut next = Vec::new();
+        for endpoint in endpoints {
+            if next.iter().any(|(_, e)| *e == endpoint) {
+                continue;
+            }
+            let id = match self.choices.iter().find(|(_, e)| *e == endpoint) {
+                Some((id, _)) => *id,
+                None => {
+                    self.next_id += 1;
+                    self.next_id
+                }
+            };
+            next.push((id, endpoint));
+        }
+        next.sort_by_key(|(id, _)| *id);
+        if let Some((active, _)) = &self.current
+            && !next.iter().any(|(id, _)| id == active)
+        {
+            self.disconnect();
+        }
+        self.choices = next;
+        self.choices
+            .iter()
+            .map(|(id, e)| Choice {
+                id: *id,
+                board: e.board,
+            })
+            .collect()
     }
 
-    pub fn connect(&mut self, index: usize) -> Result<Value> {
-        let (board, info) = self
+    pub fn list(&mut self) -> Result<Vec<Choice>> {
+        let api = HidApi::new().map_err(|e| e.to_string())?;
+        Ok(self.update(api.device_list().filter_map(Endpoint::from_info)))
+    }
+
+    pub fn connect(&mut self, id: u32) -> Result<Value> {
+        let (_, endpoint) = self
             .choices
-            .get(index)
+            .iter()
+            .find(|(n, _)| *n == id)
             .ok_or("Обновите список устройств.")?;
         let api = HidApi::new().map_err(|e| e.to_string())?;
-        // Recheck the path, which the OS can reuse after a USB disconnect.
         let live = api
             .device_list()
-            .find(|d| d.path() == info.path() && identify(d) == Some(*board))
+            .find(|d| {
+                d.path() == endpoint.path.as_c_str()
+                    && Endpoint::from_info(d).as_ref() == Some(endpoint)
+            })
             .ok_or("Клавиатура отключена.")?;
         let device = live
             .open_device(&api)
             .map_err(|e| format!("Нет доступа к HID. В Linux проверьте правила udev. {e}"))?;
-        if identify(&device.get_device_info().map_err(|e| e.to_string())?) != Some(*board) {
+        if identify(&device.get_device_info().map_err(|e| e.to_string())?) != Some(endpoint.board) {
             return Err("Конфигурационный интерфейс изменился.".into());
         }
-        let mut session = Session::new(*board, Native(device));
+        let mut session = Session::new(endpoint.board, Native(device));
         let snapshot = pollster::block_on(session.run(Command::Read))?;
-        self.current = Some((live.clone(), session));
+        self.current = Some((id, session));
         Ok(snapshot)
     }
-    pub fn run(&mut self, cmd: Command) -> Result<Value> {
-        pollster::block_on(
-            self.current
-                .as_mut()
-                .ok_or("Сначала подключите клавиатуру.")?
-                .1
-                .run(cmd),
-        )
+
+    pub fn run(&mut self, id: u32, cmd: Command) -> Result<Value> {
+        let (active, session) = self
+            .current
+            .as_mut()
+            .ok_or("Сначала подключите клавиатуру.")?;
+        if *active != id {
+            return Err("Активная клавиатура изменилась. Подключите её заново.".into());
+        }
+        pollster::block_on(session.run(cmd))
     }
-    pub fn attached(&self) -> Result<bool> {
-        let Some((info, _)) = &self.current else {
-            return Ok(false);
-        };
-        let api = HidApi::new().map_err(|e| e.to_string())?;
-        Ok(api
-            .device_list()
-            .any(|d| d.path() == info.path() && identify(d) == identify(info)))
-    }
+
     pub fn disconnect(&mut self) {
         self.current = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mkod::MODELS;
+
+    fn endpoint(path: &str, model: usize) -> Endpoint {
+        Endpoint {
+            board: MODELS[model],
+            path: std::ffi::CString::new(path).unwrap(),
+            serial: None,
+            #[cfg(target_os = "linux")]
+            inode: 1,
+        }
+    }
+
+    #[test]
+    fn scan_handles_survive_reordering_but_not_replacement() {
+        let mut devices = Devices::default();
+        let first = devices.update([endpoint("a", 0), endpoint("b", 0)].into_iter());
+        assert_ne!(first[0].id, first[1].id);
+        let reordered =
+            devices.update([endpoint("b", 0), endpoint("a", 0), endpoint("a", 0)].into_iter());
+        assert_eq!(reordered.len(), 2);
+        assert_eq!(reordered[0].id, first[0].id);
+        assert_eq!(reordered[1].id, first[1].id);
+        let replaced = devices.update([endpoint("a", 1)].into_iter());
+        assert_ne!(replaced[0].id, first[0].id);
+        assert_eq!(replaced[0].board, MODELS[1]);
+        devices.update(std::iter::empty());
+        let replug = devices.update([endpoint("a", 1)].into_iter());
+        assert_ne!(replug[0].id, replaced[0].id);
+        assert!(devices.connect(replaced[0].id).is_err());
     }
 }

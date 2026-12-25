@@ -1,9 +1,22 @@
 //! Everglide SparkLink v2. See PROTOCOL.md for packet layout and verification.
 use super::{Change, Command, Transport};
-use crate::{Board, Key, Light, Result, Snapshot, Travel};
+use crate::{Board, Capabilities, Key, Light, Result, Snapshot, Travel};
 use serde_json::{Value, json};
 
 type Frame = [u8; 64];
+
+pub(super) fn capabilities(protocol_minor: u8, effects: u8) -> Capabilities {
+    Capabilities {
+        actuation: true,
+        rapid_trigger: true,
+        interval_trigger: protocol_minor >= 3,
+        dead_zones: true,
+        remap: true,
+        lighting: effects > 0,
+        live_depth: true,
+    }
+}
+
 const STALE: &str = "Профиль или настройки изменились. Считайте данные заново.";
 const INVALID: &str = "Недопустимые параметры. Проверьте ход клавиш и мёртвые зоны.";
 const VERIFY: &str = "Клавиатура не подтвердила изменение. Считайте настройки заново.";
@@ -15,7 +28,6 @@ struct State {
     device: Frame,
     sensors: Vec<Frame>,
     palette: Frame,
-    version: [u8; 4],
 }
 
 pub(super) struct SparkLink<T> {
@@ -146,8 +158,17 @@ impl<T: Transport> SparkLink<T> {
         } else {
             0
         };
-        let light = lighting(&self.get(&[5, 1, 0, 0]).await?);
-        let palette = self.get(&[5, 1, 0, 1]).await?;
+        let capabilities = capabilities(v[3], effects);
+        // A missing main lighting zone must not prevent reading the keyboard.
+        let (light, palette) = if capabilities.lighting {
+            let light = lighting(&self.get(&[5, 1, 0, 0]).await?);
+            if light.slot >= 8 {
+                return Err("Неизвестная палитра подсветки.".into());
+            }
+            (light, self.get(&[5, 1, 0, 1]).await?)
+        } else {
+            (lighting(&[0; 64]), [0; 64])
+        };
         let layout = self.board.layout();
         let mut keys = Vec::with_capacity(layout.len());
         let mut sensors = Vec::with_capacity(layout.len());
@@ -182,6 +203,7 @@ impl<T: Transport> SparkLink<T> {
         }
         let view = Snapshot {
             board: self.board,
+            capabilities,
             firmware: version(&device[8..12]),
             protocol: version(&v[2..6]),
             profile,
@@ -198,7 +220,6 @@ impl<T: Transport> SparkLink<T> {
             device,
             sensors,
             palette,
-            version: v[2..6].try_into().unwrap(),
         })
     }
 
@@ -323,7 +344,7 @@ fn sensor_edit(state: &State, idx: usize, next: Travel) -> Result<Edit> {
         next.first
     };
     if next.mode > 2
-        || (next.mode == 2 && state.version[1] < 3 && old.mode != 2)
+        || (next.mode == 2 && !state.view.capabilities.interval_trigger && old.mode != 2)
         || start == 0
         || start < next.top
         || start > limit.saturating_sub(next.bottom)

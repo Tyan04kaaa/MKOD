@@ -58,9 +58,24 @@ pub struct Light {
     pub slot: u8,
 }
 
+/// The editor consumes capabilities, never a hard-coded list of brands or
+/// firmware versions. Drivers can narrow the set after reading a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub actuation: bool,
+    pub rapid_trigger: bool,
+    pub interval_trigger: bool,
+    pub dead_zones: bool,
+    pub remap: bool,
+    pub lighting: bool,
+    pub live_depth: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Snapshot {
     pub board: Board,
+    pub capabilities: Capabilities,
     pub firmware: String,
     pub protocol: String,
     pub profile: u8,
@@ -99,6 +114,7 @@ pub fn preview(board: Board) -> Snapshot {
         .collect();
     Snapshot {
         board,
+        capabilities: driver::preview_capabilities(board.protocol),
         firmware: String::new(),
         protocol: String::new(),
         hz: 8000,

@@ -1,6 +1,7 @@
 // Run after tools/build-web.sh. Exercise bridge.js, real WASM and mocked WebHID.
 // Neither a browser nor permission to access physical HID devices is needed.
 import assert from "node:assert/strict";
+import { installHid } from "./hid-fixture.mjs";
 import { readFile } from "node:fs/promises";
 
 globalThis.location = new URL("https://example.org/MKOD/");
@@ -9,103 +10,15 @@ globalThis.fetch = async (url) => {
   assert.equal(url.pathname.endsWith("/dist/mkod_bg.wasm"), true);
   return new Response(await readFile(url), { headers: { "Content-Type": "application/wasm" } });
 };
-const hid = new EventTarget();
-Object.defineProperty(navigator, "hid", { value: hid });
+const hid = installHid();
 const bridge = await import("../dist/bridge.js");
 const catalog = await bridge.init(() => {
   throw Error("unexpected disconnect");
 });
 assert.equal(catalog.length, 2);
 
-class FakeDevice extends EventTarget {
-  constructor(model) {
-    super();
-    this.model = model;
-    Object.assign(this, model.board);
-    this.collections = [{ usagePage: 0xffb0, usage: 1 }];
-    this.profile = 0;
-    this.travel = new Map();
-    this.commits = [];
-  }
-  async open() {
-    this.opened = true;
-  }
-  async close() {
-    this.opened = false;
-  }
-  async sendReport(id, packet) {
-    assert(this.opened);
-    assert.equal(id, 0);
-    assert.equal(packet.length, 64);
-    const a = packet.slice();
-    const view = new DataView(a.buffer);
-    const [group, command, x, y] = packet;
-    switch (group * 256 + command) {
-      case 0x0102:
-        a[2] = 1;
-        view.setUint32(4, this.boardId);
-        break;
-      case 0x0101:
-        a[2] = 1;
-        a[3] = 3;
-        break;
-      case 0x0203:
-        if (x === 2) this.profile = y;
-        a[3] = x === 0 ? 4 : x === 1 ? this.profile : y;
-        break;
-      case 0x0205:
-        break;
-      case 0x020c:
-        a[3] = 1;
-        break;
-      case 0x0208:
-        a[3] = 1;
-        a[5] = 20;
-        break;
-      case 0x0305:
-        for (const key of this.model.keys) if (key.row === x) a[3 + 2 * key.col] = 1;
-        break;
-      case 0x0301:
-        for (const key of this.model.keys)
-          if (key.row === y) view.setUint16(4 + key.col * 2, key.code, true);
-        break;
-      case 0x0401:
-        if (this.travel.has(x * 32 + y)) a.set(this.travel.get(x * 32 + y), 4);
-        else
-          for (const [i, n] of [
-            [5, 1500],
-            [7, 1500],
-            [9, 250],
-            [11, 150],
-            [13, 150],
-            [23, 3500],
-          ])
-            view.setUint16(i, n, true);
-        break;
-      case 0x0402:
-        this.travel.set(x * 32 + y, a.slice(4));
-        break;
-      case 0x0403:
-        if (y === 2) view.setUint16(8, 1150, true);
-        break;
-      case 0x0501:
-        if (y === 0) a.set([3, 0, 35, 25, 0, 3], 4);
-        break;
-      case 0x0202:
-        this.commits.push(x);
-        break;
-      default:
-        throw Error("Unexpected HID request");
-    }
-    const report = new Event("inputreport");
-    report.reportId = 0;
-    report.data = view;
-    queueMicrotask(() => this.dispatchEvent(report));
-  }
-}
-
 for (const config of catalog) {
-  const device = new FakeDevice(config);
+  const device = hid.create(config);
   hid.requestDevice = async ({ filters }) => {
     assert(
       filters.some(
@@ -138,3 +51,41 @@ for (const config of catalog) {
   assert.equal(device.opened, false);
   console.log("WebHID simulation passed for", result.board.name);
 }
+
+// Previously granted keyboards are discovered without a permission request.
+// An unrelated manufacturer, usage or marketing name must not open a session.
+const unrelated = hid.create(catalog[0], { vendorId: 0x1234 });
+const wrongPage = hid.create(catalog[1], { collections: [{ usagePage: 1, usage: 6 }] });
+const first = hid.create(catalog[1], { productName: "SU75 Ultra" });
+const second = hid.create(catalog[1]);
+hid.devices = [unrelated, wrongPage, first, second, first];
+hid.requestDevice = () => {
+  throw Error("unexpected picker");
+};
+const choices = await bridge.list();
+assert.equal(choices.length, 2);
+assert.notEqual(choices[0].id, choices[1].id);
+hid.devices.reverse();
+assert.deepEqual(
+  (await bridge.list()).map((d) => d.id),
+  choices.map((d) => d.id),
+);
+const verified = await bridge.connect(choices[0]);
+assert.equal(verified.board.manufacturer, "Everglide");
+assert.equal(verified.board.model, "SU75 Pro V2");
+assert.equal(verified.keys.length, 81);
+assert.equal(first.opened, true);
+assert.equal(second.opened, undefined);
+assert.equal(unrelated.opened, undefined);
+assert.equal(wrongPage.opened, undefined);
+assert.deepEqual(first.commits, []);
+await bridge.disconnect();
+hid.remove(0);
+await assert.rejects(bridge.connect(choices[0]), /отключена/);
+const impostor = hid.create(catalog[0], { boardId: 0x00300002 });
+hid.devices = [impostor];
+await assert.rejects(bridge.connect((await bridge.list())[0]), /ревизия/);
+assert.deepEqual(impostor.commands, [0x0102]);
+assert.equal(impostor.opened, false);
+assert.equal(bridge.activeId, null);
+console.log("Discovery passed for aliases, identical models, mismatched interfaces and board IDs");

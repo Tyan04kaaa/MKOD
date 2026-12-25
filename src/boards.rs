@@ -9,6 +9,10 @@ pub enum Protocol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Board {
+    // USB product strings may be aliases or OEM names. Only the catalogue
+    // supplies the public identity once the driver has verified the board.
+    pub manufacturer: &'static str,
+    pub model: &'static str,
     pub name: &'static str,
     pub vendor_id: u16,
     pub product_id: u16,
@@ -27,6 +31,8 @@ enum Layout {
 
 pub const MODELS: [Board; 2] = [
     Board {
+        manufacturer: "Everglide",
+        model: "SU66 Max",
         name: "Everglide SU66 Max",
         vendor_id: 0x1ca6,
         product_id: 0x3009,
@@ -37,6 +43,8 @@ pub const MODELS: [Board; 2] = [
         layout: Layout::Su66,
     },
     Board {
+        manufacturer: "Everglide",
+        model: "SU75 Pro V2",
         name: "Everglide SU75 Pro V2",
         vendor_id: 0x1ca6,
         product_id: 0x3007,

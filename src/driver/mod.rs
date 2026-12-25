@@ -1,6 +1,6 @@
 mod sparklink;
 
-use crate::{Board, Light, Result, Travel, boards::Protocol};
+use crate::{Board, Capabilities, Light, Result, Travel, boards::Protocol};
 use serde::Deserialize;
 use serde_json::Value;
 use sparklink::SparkLink;
@@ -41,6 +41,12 @@ pub struct Session<T>(Backend<T>);
 
 enum Backend<T> {
     SparkLink(SparkLink<T>),
+}
+
+pub(crate) fn preview_capabilities(protocol: Protocol) -> Capabilities {
+    match protocol {
+        Protocol::SparkLinkV2 => sparklink::capabilities(3, 20),
+    }
 }
 
 impl<T: Transport> Session<T> {
