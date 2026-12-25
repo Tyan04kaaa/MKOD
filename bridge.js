@@ -45,7 +45,7 @@ export async function init(onLost, onChange = () => {}) {
     );
     models = await native({ op: "catalog" });
   } else {
-    wasm = await import("./mkod.js?v=c9cd5ff3615a");
+    wasm = await import("./mkod.js?v=cbcb6660aa28");
     await wasm.default();
     models = JSON.parse(wasm.catalog());
     navigator.hid?.addEventListener("connect", ({ device }) => {

@@ -1120,11 +1120,19 @@ h1 {
   width: 100%;
   pointer-events: none;
 }
-.moving {
-  transition: transform 0.16s ease-out;
+.switch-art canvas {
+  display: block;
+  width: 100%;
+  height: auto;
 }
-#hero:hover .moving {
-  transform: translateY(17px) !important;
+.switch-art:is(.studio, .hero) {
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+.switch-art:active {
+  cursor: grabbing;
 }
 
 /* Device editor */
@@ -1529,7 +1537,7 @@ article:not(.act) .field + .field {
   margin-top: 15px;
 }
 .spec span + span {
-  color: var(--tint);
+  color: #c3cdd1;
   border-radius: 5px;
   padding: 4px 7px;
   background: color-mix(in srgb, var(--tint) 8%, transparent);
@@ -1541,9 +1549,99 @@ article:not(.act) .field + .field {
   padding: 14px;
   gap: 8px;
 }
-.preview svg {
-  width: 44%;
-  max-width: 146px;
+#modal:has(.studio-view) {
+  width: min(556px, 94vw);
+}
+.studio-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 10px 16px 14px 10px;
+  background:
+    radial-gradient(
+      ellipse at 28% 45%,
+      color-mix(in srgb, var(--tint) 18%, transparent),
+      transparent 59%
+    ),
+    #0d1318;
+}
+.studio-frame {
+  display: grid;
+  place-items: center;
+  position: relative;
+}
+.studio-frame span {
+  color: var(--muted);
+  font-size: 11px;
+  pointer-events: none;
+  position: absolute;
+  bottom: 0;
+  left: 6px;
+}
+.studio-frame:has(.studio:active) span {
+  display: none;
+}
+.studio {
+  max-width: 326px;
+  filter: drop-shadow(0 10px 12px #0008);
+}
+.studio-info {
+  display: grid;
+  gap: 6px;
+  min-width: 136px;
+}
+.studio-info :is(strong, small) {
+  text-align: center;
+}
+.studio-info button {
+  font-size: 13px;
+  padding: 8px;
+  min-height: 34px;
+}
+.studio-info [aria-pressed="true"] {
+  color: var(--accent);
+}
+.studio-caption {
+  grid-column: 1/-1;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+  color: var(--muted);
+  padding-left: 6px;
+  font-size: 12px;
+}
+.studio-caption a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+@media (max-width: 520px) {
+  .studio-view {
+    grid-template-columns: 1fr;
+    padding: 8px;
+  }
+  .studio {
+    max-width: 230px;
+  }
+  .studio-info {
+    grid-template-columns: 1fr 1fr;
+  }
+  .studio-info small,
+  .studio-info strong {
+    margin: 0;
+    align-self: center;
+    font-size: 14px;
+    text-align: left;
+  }
+  .studio-info strong {
+    text-align: right;
+  }
+  .studio-info button {
+    font-size: 12px;
+    padding: 6px;
+  }
+  .studio-caption {
+    justify-content: center;
+  }
 }
 .preview strong {
   display: block;
