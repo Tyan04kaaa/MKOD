@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/verify-pages.yml']
+    paths: ['.github/workflows/verify-pages.yml', 'tests/live.mjs']
 
 permissions:
   contents: read
@@ -37,11 +37,7 @@ jobs:
           sha256sum dist/*
       - name: Test both devices against the published WebHID code
         run: node tests/web.mjs
-      - name: Open the public URL in headless Chrome
-        shell: bash
+      - name: Open both layouts on the public site in Chrome
         run: |
-          set -euo pipefail
-          google-chrome --headless --disable-gpu --user-data-dir="$RUNNER_TEMP/mkod-profile" \
-            --virtual-time-budget=12000 --dump-dom "$SITE" > "$RUNNER_TEMP/site.html"
-          grep -Fq 'Everglide SU66 Max' "$RUNNER_TEMP/site.html"
-          test "$(grep -o 'data-index="[0-9]*"' "$RUNNER_TEMP/site.html" | wc -l)" -eq 66
+          npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+          node tests/live.mjs
