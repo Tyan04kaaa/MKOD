@@ -7,6 +7,16 @@ import { switches, styles, presetTravel, profileFor } from "../dist/switches.js"
 
 assert.equal(new Set(switches.map((s) => s.id)).size, 80);
 assert.equal(new Set(switches.map((s) => s.brand)).size, 18);
+const catalogTravel = Object.fromEntries(switches.map((s) => [s.id, s.travel]));
+assert.equal(catalogTravel["Everglide / Wukong HE"], 3400);
+assert.equal(catalogTravel["Everglide / Siren"], 3400);
+assert.equal(catalogTravel["Gateron / Magnetic Jade"], 3500);
+assert.equal(catalogTravel["TTC / King (KOM)"], 3500);
+assert.equal(catalogTravel["TTC / RGB King"], 3400);
+assert.equal(catalogTravel["Unionwell / Polar Pro+"], 3500);
+assert.equal(catalogTravel["Outemu / Chixiao"], 3500);
+assert.equal(catalogTravel["HUANO / Starry Pupil"], 3550);
+assert.ok(switches.every((s) => s.travel % 10 === 0 && s.travel >= 3200 && s.travel <= 4000));
 const axes = switches.flatMap((sw) => (sw.axis ? [sw.axis] : []));
 assert.equal(new Set(axes).size, axes.length);
 for (const sw of switches) {

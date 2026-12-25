@@ -31,11 +31,17 @@ impl Transport for Native {
                 return Err("Нет ответа. Проверьте кабель и закройте другие драйверы.".into());
             }
             if id == 0 {
-                return Ok(if n == 65 && reply[0] == 0 {
-                    reply[1..n].to_vec()
+                let frame = if n == 65 && reply[0] == 0 {
+                    &reply[1..n]
                 } else {
-                    reply[..n].to_vec()
-                });
+                    &reply[..n]
+                };
+                // Depth polling can leave stale row replies in the HID queue.
+                // Only a reply echoing this request header belongs to the caller.
+                if frame.len() >= 2 && frame[0] == bytes[0] && frame[1] == bytes[1] {
+                    return Ok(frame.to_vec());
+                }
+                continue;
             }
             if n >= 8 && reply[0] == id && reply[1] == bytes[0] && reply[6..8] == bytes[5..7] {
                 return Ok(reply[1..n].to_vec());

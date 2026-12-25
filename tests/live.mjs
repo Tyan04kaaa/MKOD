@@ -33,6 +33,17 @@ try {
     console.log("Rendered", name, count, "keys at", page.url());
   };
   await checkBoard("Everglide SU66 Max", 66);
+  await page.click("#currentSwitch");
+  await page.selectOption("#maker", "Gateron");
+  await page.fill("#query", "Magnetic Jade");
+  await page.locator(".tile-card").filter({ hasText: "Magnetic Jade" }).first().click();
+  await page.click("#setPreset");
+  assert.equal(await page.inputValue("#n-act"), "1,50");
+  assert.equal(
+    (await page.locator("#panel .scale span").last().innerText()).trim(),
+    "3,50 мм",
+  );
+  await page.click("#undo");
   await page.locator("#device").click();
   await page.locator('[data-demo="1"]').click();
   await checkBoard("Everglide SU75 Pro V2", 81);

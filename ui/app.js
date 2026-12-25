@@ -206,6 +206,7 @@ async function working(fn, mayWrite = false) {
   }
 }
 function load(state, real, keepSelection = false, source = null) {
+  for (const k of state.keys) k.hwRange ??= k.range;
   if (real) restorePresets(state, source);
   $("#entry").hidden = true;
   $("#editor").hidden = false;
@@ -252,7 +253,10 @@ function useDemo(board, profile = 0) {
       state.keys.forEach((k, i) => {
         k.code = data.keys[i].code;
         k.travel = data.keys[i].travel;
-        if (byId.has(data.keys[i].preset)) k.preset = data.keys[i].preset;
+        if (byId.has(data.keys[i].preset)) {
+          k.preset = data.keys[i].preset;
+          k.range = byId.get(k.preset).travel;
+        }
       });
       state.palette = data.palette;
       state.light = data.light;
@@ -582,11 +586,14 @@ function invalid() {
     if (equal(k.travel, saved.keys[i].travel)) return false;
     const t = k.travel;
     const value = t.mode ? t.first : t.press;
+    // The selected switch sets the visible travel; the device calibration
+    // still limits what can actually be written to the keyboard.
+    const limit = Math.min(k.range, k.hwRange ?? k.range);
     return (
       !value ||
-      t.top + t.bottom >= k.range ||
+      t.top + t.bottom >= limit ||
       value < t.top ||
-      value > k.range - t.bottom ||
+      value > limit - t.bottom ||
       (t.mode && (!t.down || !t.up))
     );
   });
@@ -905,7 +912,7 @@ function rememberPresets(state, source) {
   const labels = state.keys.map((k, i) => {
     const id = source.keys[i].preset;
     return byId.has(id) && equal(source.keys[i].travel, k.travel)
-      ? [k.axis, k.range, k.travel, id]
+      ? [k.axis, k.hwRange ?? k.range, k.travel, id]
       : null;
   });
   try {
@@ -920,8 +927,14 @@ function restorePresets(state, source) {
       : JSON.parse(localStorage.getItem(presetKey(state)));
     state.keys.forEach((k, i) => {
       const entry = labels?.[i];
-      if (entry && byId.has(entry[3]) && equal(entry.slice(0, 3), [k.axis, k.range, k.travel]))
+      if (
+        entry &&
+        byId.has(entry[3]) &&
+        equal(entry.slice(0, 3), [k.axis, k.hwRange ?? k.range, k.travel])
+      ) {
         k.preset = entry[3];
+        k.range = byId.get(entry[3]).travel;
+      }
     });
   } catch {}
 }
@@ -1008,13 +1021,19 @@ function switchDialog(sw) {
     submit = $("#setPreset");
   const targets = () => (scope.value === "all" ? draft.keys : selected());
   const profile = () => profileFor(sw, +mode.value);
+  const targetRange = (k) => online ? Math.min(sw.travel, k.hwRange ?? k.range) : sw.travel;
   function preview() {
     const keys = targets();
-    const limit = Math.min(...keys.map((k) => k.range));
+    const limit = Math.min(...keys.map(targetRange));
     const value = press.valueAsNumber * 1000;
     press.max = limit / 1000;
     submit.disabled = true;
-    setText("#limits", "Ход клавиш до " + mm(limit) + " мм");
+    setText(
+      "#limits",
+      online && limit < sw.travel
+        ? `Ход свитча ${mm(sw.travel)} мм · клавиатура до ${mm(limit)} мм`
+        : "Ход клавиш до " + mm(limit) + " мм",
+    );
     try {
       if (!Number.isFinite(value) || !press.validity.valid)
         throw Error("Укажите порог с шагом " + mm(draft.step) + " мм.");
@@ -1044,6 +1063,7 @@ function switchDialog(sw) {
     for (const k of keys) {
       k.preset = sw.id;
       k.travel = { ...travel };
+      k.range = sw.travel;
     }
     if (scope.value === "all") selection = new Set(draft.keys.map((_, i) => i));
     close();

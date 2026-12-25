@@ -52,6 +52,10 @@ export async function checkDiscovery(page) {
   await click("#setPreset");
   assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
   assert.equal(await page.inputValue("#n-act"), "0,725");
+  assert.equal(
+    (await page.locator("#panel .scale span").last().innerText()).trim(),
+    "3,50 мм",
+  );
   assert.equal(await page.locator(".key.edited").count(), 4);
   assert.equal(await page.evaluate(() => navigator.hid.devices[0].travel.size), 0);
   await click("#save");
@@ -71,6 +75,25 @@ export async function checkDiscovery(page) {
   await click("#refresh");
   await status("online");
   assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
+  assert.equal(await page.inputValue("#n-act"), "0,725");
+  assert.equal(
+    (await page.locator("#panel .scale span").last().innerText()).trim(),
+    "3,50 мм",
+  );
+  // Choosing a shorter switch must change the visible travel limit as well.
+  await click("#currentSwitch");
+  await page.selectOption("#maker", "Gateron");
+  await page.fill("#query", "Magnetic Jade Silent");
+  await page.selectOption("#length", "");
+  await page.locator(".tile-card").filter({ hasText: "Magnetic Jade Silent" }).click();
+  await page.selectOption("#scope", "selected");
+  await click("#setPreset");
+  assert.equal(await page.inputValue("#n-act"), "1,83");
+  assert.equal(
+    (await page.locator("#panel .scale span").last().innerText()).trim(),
+    "3,20 мм",
+  );
+  await click("#undo");
   assert.equal(await page.inputValue("#n-act"), "0,725");
   console.log("Chooser, switch hub, thresholds on WASD and read-back passed");
 
