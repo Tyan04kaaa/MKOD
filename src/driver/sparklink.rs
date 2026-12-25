@@ -1,6 +1,6 @@
 //! Everglide SparkLink v2. See PROTOCOL.md for packet layout and verification.
-use super::{Change, Command, RATES, Transport};
-use crate::{Board, Capabilities, Key, Light, Result, Snapshot, Travel};
+use super::{AdvancedSpec, Change, CodeChange, Command, RATES, Transport};
+use crate::{Board, Capabilities, Key, Led, Light, Result, Snapshot, Travel};
 use serde_json::{Value, json};
 
 type Frame = [u8; 64];
@@ -34,6 +34,7 @@ pub(super) struct SparkLink<T> {
     board: Board,
     io: T,
     state: Option<State>,
+    calibrating: bool,
 }
 
 fn word(f: &Frame, i: usize) -> u16 {
@@ -91,6 +92,7 @@ impl<T: Transport> SparkLink<T> {
             board,
             io,
             state: None,
+            calibrating: false,
         }
     }
 
@@ -160,6 +162,7 @@ impl<T: Transport> SparkLink<T> {
         let rate = self.get(&[2, 5, 1]).await?[3];
         let hz = RATES.get(rate as usize).copied().unwrap_or(0);
         let step = u16::from(self.get(&[2, 12, 0]).await?[3]).max(1);
+        let system_mode = self.get(&[2, 4, 1]).await?[3];
         let areas = self.get(&[2, 8, 0]).await?;
         let effects = if areas[3] > 0 && areas[4] == 0 {
             areas[5]
@@ -167,23 +170,41 @@ impl<T: Transport> SparkLink<T> {
             0
         };
         let capabilities = capabilities(v[3], effects);
-        // A missing main lighting zone must not prevent reading the keyboard.
-        let (light, palette) = if capabilities.lighting {
+        let (light, palette, leds) = if capabilities.lighting {
             let light = lighting(&self.get(&[5, 1, 0, 0]).await?);
             if light.slot >= 8 {
                 return Err("Неизвестная палитра подсветки.".into());
             }
-            (light, self.get(&[5, 1, 0, 1]).await?)
+            let palette = self.get(&[5, 1, 0, 1]).await?;
+            let mut leds = Vec::with_capacity(126);
+            for page in 0..9u8 {
+                let f = self.get(&[5, 3, 0, page]).await?;
+                for i in 0..15 {
+                    let o = 4 + i * 4;
+                    leds.push(Led {
+                        r: f[o + 2],
+                        g: f[o + 1],
+                        b: f[o],
+                        custom: f[o + 3] == 0xff,
+                    });
+                }
+            }
+            leds.truncate(126);
+            (light, palette, leds)
         } else {
-            (lighting(&[0; 64]), [0; 64])
+            (lighting(&[0; 64]), [0; 64], Vec::new())
         };
         let layout = self.board.layout();
         let mut keys = Vec::with_capacity(layout.len());
         let mut sensors = Vec::with_capacity(layout.len());
+        let mut layers = vec![vec![0u16; layout.len()]; 4];
         for row in layout[0].row..=5 {
             let style = self.get(&[3, 5, row]).await?;
             let codes = self.get(&[3, 1, 0, row]).await?;
-            for &pos in layout.iter().filter(|p| p.row == row) {
+            let codes1 = self.get(&[3, 1, 1, row]).await?;
+            let codes2 = self.get(&[3, 1, 2, row]).await?;
+            let codes3 = self.get(&[3, 1, 3, row]).await?;
+            for (index, &pos) in layout.iter().enumerate().filter(|(_, p)| p.row == row) {
                 let col = usize::from(pos.col);
                 if word(&style, 3 + 2 * col) & 15 == 0 {
                     return Err(format!(
@@ -192,6 +213,10 @@ impl<T: Transport> SparkLink<T> {
                     ));
                 }
                 let code = word(&codes, 4 + 2 * col);
+                layers[0][index] = code;
+                layers[1][index] = word(&codes1, 4 + 2 * col);
+                layers[2][index] = word(&codes2, 4 + 2 * col);
+                layers[3][index] = word(&codes3, 4 + 2 * col);
                 let f = self.get(&[4, 1, row, pos.col]).await?;
                 let range = match word(&f, 23) {
                     0 => 4000,
@@ -225,6 +250,9 @@ impl<T: Transport> SparkLink<T> {
             light,
             effects,
             palette: colors(&palette),
+            system_mode,
+            layers,
+            leds,
         };
         Ok(State {
             view,
@@ -247,6 +275,14 @@ impl<T: Transport> SparkLink<T> {
     }
 
     pub async fn execute(&mut self, cmd: Command) -> Result<Value> {
+        if self.calibrating
+            && !matches!(
+                &cmd,
+                Command::CalibrateRead | Command::CalibrateStop { .. } | Command::Read
+            )
+        {
+            return Err("Сначала завершите или отмените калибровку.".into());
+        }
         match cmd {
             Command::Read => {
                 self.state = None;
@@ -288,22 +324,268 @@ impl<T: Transport> SparkLink<T> {
             Command::Apply {
                 profile,
                 keys,
+                codes,
+                system,
                 light,
                 palette,
+                leds,
             } => {
+                if system.is_some_and(|mode| mode > 1) {
+                    return Err(INVALID.into());
+                }
                 let cached = self.state.take().ok_or(STALE)?;
                 if cached.view.profile != profile || self.read().await? != cached {
                     return Err(STALE.into());
                 }
                 // Construct and validate ALL edits before the first write.
-                let edits = plan(&cached, keys, light, palette)?;
+                let edits = plan(&cached, keys, &codes, light, palette, leds.as_deref())?;
                 self.apply(&edits, profile).await?;
+                if let Some(mode) = system
+                    && mode != cached.view.system_mode
+                {
+                    self.send(&[2, 4, 2, mode], 2).await?;
+                    if self.get(&[2, 4, 1]).await?[3] != mode {
+                        return Err(VERIFY.into());
+                    }
+                }
+            }
+            Command::RenameProfile { profile, name } => {
+                let cached = self.state.as_ref().ok_or(STALE)?;
+                if usize::from(profile) >= cached.view.profiles.len() {
+                    return Err(INVALID.into());
+                }
+                let bytes = name.as_bytes();
+                if bytes.is_empty() || bytes.len() > 32 || bytes.contains(&0) {
+                    return Err("Имя профиля должно быть от 1 до 32 байт.".into());
+                }
+                let mut request = vec![2, 3, 4, profile];
+                request.extend_from_slice(bytes);
+                self.send(&request, 2).await?;
+                let reply = self.get(&[2, 3, 3, profile]).await?;
+                let got: String = String::from_utf8_lossy(&reply[4..36])
+                    .chars()
+                    .take_while(|c| *c != '\0' && *c != '\u{fffd}')
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if got != name {
+                    return Err(VERIFY.into());
+                }
+                self.state = None;
+            }
+            Command::AdvancedRead => {
+                if self.state.is_none() {
+                    return Err(STALE.into());
+                }
+                let layout = self.board.layout();
+                let mut out = Vec::with_capacity(layout.len());
+                for pos in layout {
+                    let f = self.send(&[6, 1, pos.row, pos.col, 0], 4).await?;
+                    out.push(advanced_json(&f));
+                }
+                return Ok(json!(out));
+            }
+            Command::AdvancedSet { row, col, record } => {
+                let cached = self.state.take().ok_or(STALE)?;
+                let layout = self.board.layout();
+                let index = |r: u8, c: u8| {
+                    layout
+                        .iter()
+                        .position(|p| p.row == r && p.col == c)
+                        .ok_or(INVALID)
+                };
+                let first = index(row, col)?;
+                let mut writes: Vec<(Frame, usize)> = Vec::new();
+                let mut involved = vec![(row, col)];
+                let mut frames = Vec::new();
+                match record {
+                    AdvancedSpec::None => frames.push(adv_clear(row, col)),
+                    AdvancedSpec::Dks {
+                        keycodes,
+                        travels,
+                        deadzones,
+                    } => frames.push(adv_dks(row, col, keycodes, travels, deadzones)?),
+                    AdvancedSpec::Mpt { keycodes, depths } => {
+                        if !(depths[0] > 0 && depths[0] < depths[1] && depths[1] < depths[2]) {
+                            return Err(INVALID.into());
+                        }
+                        frames.push(adv_mpt(row, col, keycodes, depths));
+                    }
+                    AdvancedSpec::Mt { keycodes, time } => {
+                        frames.push(adv_simple(row, col, 3, &keycodes, time));
+                    }
+                    AdvancedSpec::Tgl { keycode, time } => {
+                        frames.push(adv_simple(row, col, 4, &[keycode], time));
+                    }
+                    AdvancedSpec::End { keycodes, delay } => {
+                        frames.push(adv_simple(row, col, 5, &keycodes, delay));
+                    }
+                    AdvancedSpec::Socd {
+                        paired_row,
+                        paired_col,
+                        keycodes,
+                        delay,
+                        mode,
+                    } => {
+                        if mode > 3 || (paired_row == row && paired_col == col) {
+                            return Err(INVALID.into());
+                        }
+                        let second = index(paired_row, paired_col)?;
+                        let modes = [[0u8, 0u8], [1, 2], [2, 1], [3, 3]];
+                        let [ma, mb] = modes[usize::from(mode)];
+                        let mut a = vec![6, 2, row, col, 6, paired_row, paired_col];
+                        a.extend_from_slice(&keycodes[0].to_le_bytes());
+                        a.extend_from_slice(&keycodes[1].to_le_bytes());
+                        a.extend_from_slice(&delay.to_le_bytes());
+                        a.push(ma);
+                        let mut b = vec![6, 2, paired_row, paired_col, 6, row, col];
+                        b.extend_from_slice(&keycodes[1].to_le_bytes());
+                        b.extend_from_slice(&keycodes[0].to_le_bytes());
+                        b.extend_from_slice(&delay.to_le_bytes());
+                        b.push(mb);
+                        frames.push((frame_of(&a), 14));
+                        frames.push((frame_of(&b), 14));
+                        involved.push((paired_row, paired_col));
+                        let _ = second;
+                    }
+                    AdvancedSpec::Rs {
+                        paired_row,
+                        paired_col,
+                        keycodes,
+                        delay,
+                    } => {
+                        if paired_row == row && paired_col == col {
+                            return Err(INVALID.into());
+                        }
+                        index(paired_row, paired_col)?;
+                        let mut a = vec![6, 2, row, col, 7, paired_row, paired_col];
+                        a.extend_from_slice(&keycodes[0].to_le_bytes());
+                        a.extend_from_slice(&keycodes[1].to_le_bytes());
+                        a.extend_from_slice(&delay.to_le_bytes());
+                        let mut b = vec![6, 2, paired_row, paired_col, 7, row, col];
+                        b.extend_from_slice(&keycodes[1].to_le_bytes());
+                        b.extend_from_slice(&keycodes[0].to_le_bytes());
+                        b.extend_from_slice(&delay.to_le_bytes());
+                        frames.push((frame_of(&a), 13));
+                        frames.push((frame_of(&b), 13));
+                        involved.push((paired_row, paired_col));
+                    }
+                }
+                for f in frames {
+                    writes.push(f);
+                }
+                let before: Vec<Frame> = involved
+                    .iter()
+                    .map(|&(r, c)| cached.sensors[index(r, c).expect("layout stable")])
+                    .collect();
+                let _ = first;
+                self.write_advanced(writes, involved, before).await?;
+            }
+            Command::AdvancedClear { row, col } => {
+                let cached = self.state.take().ok_or(STALE)?;
+                let layout = self.board.layout();
+                let i = layout
+                    .iter()
+                    .position(|p| p.row == row && p.col == col)
+                    .ok_or(INVALID)?;
+                let before = vec![cached.sensors[i]];
+                self.write_advanced(vec![adv_clear(row, col)], vec![(row, col)], before)
+                    .await?;
+            }
+            Command::CalibrateStart => {
+                if self.state.is_none() {
+                    return Err(STALE.into());
+                }
+                self.send(&[2, 6, 0], 2).await?;
+                self.calibrating = true;
+                return Ok(json!({"started": true}));
+            }
+            Command::CalibrateRead => {
+                if self.state.is_none() {
+                    return Err(STALE.into());
+                }
+                let layout = self.board.layout();
+                let mut rows: Vec<u8> = layout.iter().map(|p| p.row).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                let mut adc = vec![0u16; layout.len()];
+                let mut route = vec![0u16; layout.len()];
+                let mut status = vec![0u16; layout.len()];
+                for row in rows {
+                    let a = self.get(&[4, 3, 0, row]).await?;
+                    let r = self.get(&[4, 3, 1, row]).await?;
+                    let s = self.get(&[4, 3, 2, row]).await?;
+                    for (i, key) in layout.iter().enumerate() {
+                        if key.row == row {
+                            let o = 4 + 2 * usize::from(key.col);
+                            adc[i] = word(&a, o);
+                            route[i] = word(&r, o);
+                            status[i] = word(&s, o);
+                        }
+                    }
+                }
+                return Ok(json!({"adc": adc, "route": route, "status": status}));
+            }
+            Command::CalibrateStop { save } => {
+                if self.calibrating {
+                    self.send(&[2, 6, 1], 2).await?;
+                    self.calibrating = false;
+                }
+                if save {
+                    self.send(&[2, 2, 1], 2).await?;
+                }
+                self.state = None;
             }
         }
         let state = self.read().await?;
         let result = json!(state.view);
         self.state = Some(state);
         Ok(result)
+    }
+
+    async fn write_advanced(
+        &mut self,
+        writes: Vec<(Frame, usize)>,
+        involved: Vec<(u8, u8)>,
+        before: Vec<Frame>,
+    ) -> Result<()> {
+        for (frame, end) in &writes {
+            self.send(&frame[..*end], 2).await?;
+        }
+        for (frame, end) in &writes {
+            let r = frame[2];
+            let c = frame[3];
+            let read = self.send(&[6, 1, r, c, 0], 4).await?;
+            if read[4..*end] != frame[4..*end] {
+                return Err(VERIFY.into());
+            }
+        }
+        let mut restored = false;
+        for (i, &(r, c)) in involved.iter().enumerate() {
+            let after = self.get(&[4, 1, r, c]).await?;
+            let original = before[i];
+            if after[19..27] != original[19..27] {
+                return Err("Advanced-назначение изменило калибровку клавиши.".into());
+            }
+            if after[4..19] != original[4..19] {
+                let mut write = original;
+                write[0] = 4;
+                write[1] = 2;
+                write[2] = r;
+                write[3] = c;
+                write[19..27].copy_from_slice(&after[19..27]);
+                self.send(&write[..27], 2).await?;
+                let check = self.get(&[4, 1, r, c]).await?;
+                if check[4..27] != write[4..27] {
+                    return Err(VERIFY.into());
+                }
+                restored = true;
+            }
+        }
+        self.send(&[2, 2, 5], 2).await?;
+        if restored {
+            self.send(&[2, 2, 2], 2).await?;
+        }
+        Ok(())
     }
 
     async fn apply(&mut self, edits: &[Edit], profile: u8) -> Result<()> {
@@ -340,6 +622,97 @@ impl<T: Transport> SparkLink<T> {
             return Err(VERIFY.into());
         }
         Ok(())
+    }
+}
+
+fn frame_of(bytes: &[u8]) -> Frame {
+    let mut frame = [0u8; 64];
+    frame[..bytes.len()].copy_from_slice(bytes);
+    frame
+}
+
+fn adv_clear(row: u8, col: u8) -> (Frame, usize) {
+    (frame_of(&[6, 2, row, col, 0]), 5)
+}
+
+fn adv_dks(
+    row: u8,
+    col: u8,
+    keycodes: [u16; 4],
+    travels: [u8; 4],
+    deadzones: [u16; 2],
+) -> Result<(Frame, usize)> {
+    if deadzones[0] >= deadzones[1] || deadzones[1] > 4000 {
+        return Err(INVALID.into());
+    }
+    let mut b = vec![6, 2, row, col, 1];
+    for k in keycodes {
+        b.extend_from_slice(&k.to_le_bytes());
+    }
+    b.extend_from_slice(&travels);
+    for d in deadzones {
+        b.extend_from_slice(&d.to_le_bytes());
+    }
+    Ok((frame_of(&b), 21))
+}
+
+fn adv_mpt(row: u8, col: u8, keycodes: [u16; 3], depths: [u16; 3]) -> (Frame, usize) {
+    let mut b = vec![6, 2, row, col, 2];
+    for k in keycodes {
+        b.extend_from_slice(&k.to_le_bytes());
+    }
+    for d in depths {
+        b.extend_from_slice(&d.to_le_bytes());
+    }
+    (frame_of(&b), 17)
+}
+
+fn adv_simple(row: u8, col: u8, mode: u8, keycodes: &[u16], time: u16) -> (Frame, usize) {
+    let mut b = vec![6, 2, row, col, mode];
+    for k in keycodes {
+        b.extend_from_slice(&k.to_le_bytes());
+    }
+    b.extend_from_slice(&time.to_le_bytes());
+    (frame_of(&b), 9)
+}
+
+fn advanced_json(f: &Frame) -> Value {
+    let row = f[2];
+    let col = f[3];
+    let mode = f[4];
+    match mode {
+        0 => json!({"row":row,"col":col,"mode":0,"type":"NONE"}),
+        1 => json!({
+            "row":row,"col":col,"mode":1,"type":"DKS",
+            "keycodes":[word(f,5),word(f,7),word(f,9),word(f,11)],
+            "travels":[f[13],f[14],f[15],f[16]],
+            "deadzones":[word(f,17),word(f,19)]
+        }),
+        2 => json!({
+            "row":row,"col":col,"mode":2,"type":"MPT",
+            "keycodes":[word(f,5),word(f,7),word(f,9)],
+            "depths":[word(f,11),word(f,13),word(f,15)]
+        }),
+        3 => {
+            json!({"row":row,"col":col,"mode":3,"type":"MT","keycodes":[word(f,5),word(f,7)],"time":word(f,9)})
+        }
+        4 => {
+            json!({"row":row,"col":col,"mode":4,"type":"TGL","keycode":word(f,5),"time":word(f,7)})
+        }
+        5 => {
+            json!({"row":row,"col":col,"mode":5,"type":"END","keycodes":[word(f,5),word(f,7)],"delay":word(f,9)})
+        }
+        6 => json!({
+            "row":row,"col":col,"mode":6,"type":"SOCD",
+            "pairedRow":f[5],"pairedCol":f[6],
+            "keycodes":[word(f,7),word(f,9)],"delay":word(f,11),"socdMode":f[13]
+        }),
+        7 => json!({
+            "row":row,"col":col,"mode":7,"type":"RS",
+            "pairedRow":f[5],"pairedCol":f[6],
+            "keycodes":[word(f,7),word(f,9)],"delay":word(f,11)
+        }),
+        _ => json!({"row":row,"col":col,"mode":mode,"type":"UNKNOWN"}),
     }
 }
 
@@ -390,8 +763,10 @@ fn sensor_edit(state: &State, idx: usize, next: Travel) -> Result<Edit> {
 fn plan(
     state: &State,
     keys: Vec<Change>,
+    codes: &[CodeChange],
     light: Option<Light>,
     palette: Option<[[u8; 3]; 8]>,
+    leds: Option<&[Led]>,
 ) -> Result<Vec<Edit>> {
     let view = &state.view;
     let mut edits = Vec::new();
@@ -424,6 +799,73 @@ fn plan(
                 check: vec![3, 3, 0, change.row, change.col],
                 end: 7,
             });
+        }
+    }
+    let mut used_codes = std::collections::BTreeSet::new();
+    for change in codes {
+        if change.layer >= 4 {
+            return Err(INVALID.into());
+        }
+        let idx = view
+            .keys
+            .iter()
+            .position(|k| (k.pos.row, k.pos.col) == (change.row, change.col))
+            .ok_or(INVALID)?;
+        if !used_codes.insert((change.layer, idx)) || change.code == 0xf200 {
+            return Err(INVALID.into());
+        }
+        let current = view
+            .layers
+            .get(usize::from(change.layer))
+            .and_then(|layer| layer.get(idx))
+            .copied()
+            .ok_or(INVALID)?;
+        if change.code != current {
+            let [lo, hi] = change.code.to_le_bytes();
+            edits.push(Edit {
+                group: 4,
+                write: report(&[3, 4, change.layer, change.row, change.col, lo, hi]),
+                check: vec![3, 3, change.layer, change.row, change.col],
+                end: 7,
+            });
+        }
+    }
+    if let Some(want) = leds {
+        if want.len() != 126 || view.leds.len() != 126 {
+            return Err(INVALID.into());
+        }
+        for page in 0..9usize {
+            let mut data = vec![5u8, 4, 0, page as u8];
+            let mut differs = false;
+            for i in 0..15usize {
+                let idx = page * 15 + i;
+                let led = want.get(idx).copied().unwrap_or(Led {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    custom: false,
+                });
+                let cur = view.leds.get(idx).copied().unwrap_or(Led {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    custom: false,
+                });
+                if led != cur {
+                    differs = true;
+                }
+                data.extend_from_slice(&[led.b, led.g, led.r, if led.custom { 0xff } else { 0 }]);
+            }
+            if differs {
+                let mut frame = [0u8; 64];
+                frame.copy_from_slice(&data);
+                edits.push(Edit {
+                    group: 3,
+                    write: frame,
+                    check: vec![5, 3, 0, page as u8],
+                    end: 64,
+                });
+            }
         }
     }
     if let Some(rgb) = palette.filter(|p| p != &view.palette) {

@@ -60,6 +60,17 @@ pub struct Light {
     pub slot: u8,
 }
 
+/// Per-LED override of the main lighting matrix. `custom` marks an individually
+/// painted LED; the rest follow the selected effect/palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Led {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub custom: bool,
+}
+
 /// The editor consumes capabilities, never a hard-coded list of brands or
 /// firmware versions. Drivers can narrow the set after reading a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -89,12 +100,17 @@ pub struct Snapshot {
     pub light: Light,
     pub effects: u8,
     pub palette: [[u8; 3]; 8],
+    pub system_mode: u8,
+    /// Four keymap layers in key order: layer 0 is main, layers 1–3 are Fn1–Fn3.
+    pub layers: Vec<Vec<u16>>,
+    /// Main keyboard LED matrix (6 × 21 addressing space), empty when unsupported.
+    pub leds: Vec<Led>,
 }
 
 /// A virtual device for exploring the editor without touching any HID endpoint.
 pub fn preview(board: Board) -> Snapshot {
     let sayo = board.protocol == boards::Protocol::SayoV2;
-    let keys = board
+    let keys: Vec<Key> = board
         .layout()
         .into_iter()
         .map(|pos| {
@@ -118,6 +134,7 @@ pub fn preview(board: Board) -> Snapshot {
             }
         })
         .collect();
+    let base: Vec<u16> = keys.iter().map(|k| k.code).collect();
     Snapshot {
         board,
         capabilities: driver::preview_capabilities(board.protocol),
@@ -152,5 +169,23 @@ pub fn preview(board: Board) -> Snapshot {
             [166, 109, 238],
             [240, 99, 154],
         ],
+        system_mode: 0,
+        layers: {
+            let transparent = vec![1u16; base.len()];
+            vec![base, transparent.clone(), transparent.clone(), transparent]
+        },
+        leds: if sayo {
+            vec![]
+        } else {
+            vec![
+                Led {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    custom: false
+                };
+                126
+            ]
+        },
     }
 }

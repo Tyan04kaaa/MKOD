@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { installHid } from "./hid-fixture.mjs";
 import { readFile } from "node:fs/promises";
-import { switches, styles, presetTravel, profileFor } from "../dist/switches.js";
+import { switches, hubProfile, presetTravel } from "../dist/switches.js";
 
-assert.equal(new Set(switches.map((s) => s.id)).size, 80);
+assert.equal(new Set(switches.map((s) => s.id)).size, 89);
 assert.equal(new Set(switches.map((s) => s.brand)).size, 18);
+assert.equal(switches.filter((s) => s.brand === "Wuque Studio").length, 14);
 const catalogTravel = Object.fromEntries(switches.map((s) => [s.id, s.travel]));
 assert.equal(catalogTravel["Everglide / Wukong HE"], 3400);
 assert.equal(catalogTravel["Everglide / Siren"], 3400);
@@ -20,14 +21,12 @@ assert.ok(switches.every((s) => s.travel % 10 === 0 && s.travel >= 3200 && s.tra
 const axes = switches.flatMap((sw) => (sw.axis ? [sw.axis] : []));
 assert.equal(new Set(axes).size, axes.length);
 for (const sw of switches) {
-  for (const i of styles.keys()) {
-    const travel = presetTravel(profileFor(sw, i), 3390, 10);
-    assert.equal(travel.press % 10, 0);
-    assert.ok(travel.press >= travel.top && travel.first <= 3390 - travel.bottom);
-    assert.equal(travel.mode, Number(styles[i].rt));
-  }
+  const travel = presetTravel(hubProfile(sw.travel, 10), 3390, 10);
+  assert.equal(travel.press % 10, 0);
+  assert.ok(travel.press >= travel.top && travel.first <= 3390 - travel.bottom);
+  assert.equal(travel.mode, 1);
 }
-assert.throws(() => presetTravel({ ...styles[1], press: 3500 }, 3390, 1));
+assert.throws(() => presetTravel({ ...hubProfile(3500, 1), press: 3500 }, 3390, 1));
 
 globalThis.location = new URL("https://example.org/MKOD/");
 globalThis.fetch = async (url) => {
@@ -70,6 +69,88 @@ for (const config of catalog.slice(0, 2)) {
   });
   assert.deepEqual(device.commits, [2]);
   assert.equal(state.keys[w].travel.press, 1321);
+  const p1 = result.keys[0],
+    p2 = result.keys[1];
+  let adv = await bridge.run({ op: "advancedRead" });
+  assert.equal(adv.length, result.keys.length);
+  assert.equal(adv.every((r) => r.type === "NONE"), true);
+  await bridge.run({
+    op: "advancedSet",
+    row: p1.row,
+    col: p1.col,
+    record: { type: "MPT", keycodes: [4, 5, 6], depths: [500, 1000, 1500] },
+  });
+  adv = await bridge.run({ op: "advancedRead" });
+  const mpt = adv.find((r) => r.row === p1.row && r.col === p1.col);
+  assert.equal(mpt.type, "MPT");
+  assert.deepEqual(mpt.depths, [500, 1000, 1500]);
+  await bridge.run({
+    op: "advancedSet",
+    row: p1.row,
+    col: p1.col,
+    record: {
+      type: "SOCD",
+      pairedRow: p2.row,
+      pairedCol: p2.col,
+      keycodes: [4, 26],
+      delay: 10,
+      mode: 1,
+    },
+  });
+  adv = await bridge.run({ op: "advancedRead" });
+  const socd = adv.filter((r) => r.type === "SOCD");
+  assert.equal(socd.length, 2);
+  assert.equal(socd.some((r) => r.socdMode === 1), true);
+  assert.equal(socd.some((r) => r.socdMode === 2), true);
+  await bridge.run({ op: "advancedClear", row: p1.row, col: p1.col });
+  await bridge.run({ op: "advancedClear", row: p2.row, col: p2.col });
+  adv = await bridge.run({ op: "advancedRead" });
+  assert.equal(adv.every((r) => r.type === "NONE"), true);
+  const layerState = await bridge.run({
+    op: "apply",
+    profile: 0,
+    keys: [],
+    codes: [{ layer: 1, row: p1.row, col: p1.col, code: 4 }],
+    light: null,
+    palette: null,
+    leds: null,
+  });
+  assert.equal(layerState.layers[1][0], 4);
+  const leds = layerState.leds.map((l) => ({ ...l }));
+  leds[0] = { r: 11, g: 22, b: 33, custom: true };
+  const lit = await bridge.run({
+    op: "apply",
+    profile: 0,
+    keys: [],
+    codes: [],
+    light: null,
+    palette: null,
+    leds,
+  });
+  assert.deepEqual(lit.leds[0], { r: 11, g: 22, b: 33, custom: true });
+  const sys = await bridge.run({
+    op: "apply",
+    profile: 0,
+    keys: [],
+    codes: [],
+    system: 1,
+    light: null,
+    palette: null,
+    leds: null,
+  });
+  assert.equal(sys.system_mode, 1);
+  const renamed = await bridge.run({ op: "renameProfile", profile: 0, name: "Игровой" });
+  assert.equal(renamed.profiles[0], "Игровой");
+  const initialCal = await bridge.run({ op: "calibrateRead" });
+  assert.equal(initialCal.status.length, result.keys.length);
+  await bridge.run({ op: "calibrateStart" });
+  const frame = await bridge.run({ op: "calibrateRead" });
+  assert.equal(frame.status.every((s) => s === 2), true);
+  await bridge.run({ op: "calibrateStop", save: true });
+  assert.equal(device.calibrating, false);
+  assert.equal(device.commits.includes(1), true);
+  assert.equal(device.commits.includes(4), true);
+  assert.equal(device.commits.includes(5), true);
   const other = await bridge.run({ op: "switch", profile: 2 });
   assert.equal(other.profile, 2);
   assert.deepEqual(other.rates, [8000, 4000, 2000, 1000, 500, 250]);

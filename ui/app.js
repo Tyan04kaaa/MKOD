@@ -1,7 +1,8 @@
 import * as bridge from "./bridge.js";
 import { icon } from "./icons.js";
 import { switchArt } from "./art.js";
-import { switches, fallback, styles, profileFor, presetTravel } from "./switches.js";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -28,6 +29,7 @@ function equal(a, b) {
   );
 }
 const mm = (v) => (v / 1000).toFixed(v % 10 ? 3 : 2).replace(".", ",");
+const mm3 = (v) => (v / 1000).toFixed(3).replace(".", ",");
 const hex = (n) => n.toString(16).toUpperCase().padStart(4, "0");
 const rgbHex = (rgb) => "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
 const colorArr = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
@@ -77,7 +79,7 @@ const codes = {
 for (let i = 1; i <= 12; i++) codes[i + 57] = "F" + i;
 const WASD = [26, 4, 22, 7],
   arrows = [80, 81, 82, 79];
-const label = (code) => codes[code] ?? (code ? "0x" + hex(code) : "—");
+const label = (code) => codes[code] ?? keyLabel(code);
 function cap(code, width) {
   if (code === 44) return '<i class="space"></i>';
   if (code === 227 || code === 231) return icon("win");
@@ -93,8 +95,7 @@ let catalog,
   draft,
   online = false,
   busy = false,
-  locked = false,
-  showValues = false;
+  locked = false;
 let devices = [],
   scanning = false,
   rescan = false,
@@ -106,7 +107,22 @@ let tab = "travel",
   messageTimer,
   capture = 0,
   peak = 0,
-  drag = null;
+  drag = null,
+  customLayer = 0,
+  systemTab = "win",
+  linuxLayers = null,
+  advancedRecords = null,
+  advancedLoading = false,
+  advancedMode = "SOCD",
+  paintColor = "#ff5d8f",
+  lightingDrag = false,
+  liveValues = [],
+  calFrame = null,
+  calRunning = false,
+  calAuto = true,
+  calPeaks = null,
+  calLoading = false,
+  calSaved = false;
 const selected = () => [...selection].map((i) => draft.keys[i]);
 const dirtyKeys = () => draft.keys.filter((k, i) => !equal(k, saved.keys[i]));
 const changed = () => !!draft && !equal(draft, saved);
@@ -215,6 +231,15 @@ function load(state, real, keepSelection = false, source = null) {
   locked = false;
   saved = structuredClone(state);
   draft = structuredClone(state);
+  systemTab = state.system_mode === 1 ? "mac" : "win";
+  linuxLayers = null;
+  advancedRecords = null;
+  advancedLoading = false;
+  calFrame = null;
+  calRunning = false;
+  calPeaks = null;
+  calSaved = false;
+  liveValues = [];
   if (!keepSelection) {
     $("#toast").hidden = true;
     tab = "travel";
@@ -235,6 +260,7 @@ function useDemo(board, profile = 0) {
     );
     // Coordinates and model identity always come from the Rust catalog.
     const byte = (v) => Number.isInteger(v) && v >= 0 && v <= 255;
+    const u16 = (v) => Number.isInteger(v) && v >= 0 && v <= 65535;
     const values = (source, sample) => Object.keys(sample).every((n) => byte(source[n]));
     if (
       data &&
@@ -258,6 +284,27 @@ function useDemo(board, profile = 0) {
           k.range = byId.get(k.preset).travel;
         }
       });
+      if (
+        Array.isArray(data.layers) &&
+        data.layers.length === 4 &&
+        data.layers.every((l) => l.length === state.keys.length && l.every(u16))
+      )
+        state.layers = structuredClone(data.layers);
+      if (
+        Array.isArray(data.leds) &&
+        data.leds.length === state.leds.length &&
+        data.leds.every(
+          (l) => l && byte(l.r) && byte(l.g) && byte(l.b) && typeof l.custom === "boolean",
+        )
+      )
+        state.leds = structuredClone(data.leds);
+      if (data.system_mode === 0 || data.system_mode === 1) state.system_mode = data.system_mode;
+      if (
+        Array.isArray(data.profiles) &&
+        data.profiles.length === state.profiles.length &&
+        data.profiles.every((n) => typeof n === "string")
+      )
+        state.profiles = [...data.profiles];
       state.palette = data.palette;
       state.light = data.light;
       if (state.rates.includes(data.hz)) state.hz = data.hz;
@@ -273,6 +320,12 @@ function returnHome() {
   close();
   guard(() =>
     working(async () => {
+      if (online && calRunning) {
+        try {
+          await bridge.run({ op: "calibrateStop", save: false });
+        } catch {}
+        calRunning = false;
+      }
       if (online) await bridge.disconnect();
       online = locked = false;
       draft = saved = undefined;
@@ -506,7 +559,8 @@ function chooseProfile() {
           (name, i) =>
             `<button class="option" data-profile="${i}">${icon("layers")}${escapeHtml(name)}<small>${i === draft.profile ? icon("check") : ""}</small></button>`,
         )
-        .join(""),
+        .join("") +
+      `<h3>Название активного профиля</h3><div class="preset-fields"><label>Имя<input id="profileName" maxlength="32" value="${escapeHtml(draft.profiles[draft.profile])}"></label></div><div class="dialog-buttons"><button id="renameProfile" class="primary">${icon("save", 16)}Переименовать</button></div>`,
   );
   all("[data-profile]").forEach(
     (b) =>
@@ -522,12 +576,34 @@ function chooseProfile() {
         );
       }),
   );
+  $("#renameProfile").onclick = () => {
+    const name = $("#profileName").value.trim();
+    if (!name || new TextEncoder().encode(name).length > 32)
+      return notify("Имя профиля: от 1 до 32 байт.", true);
+    if (name === draft.profiles[draft.profile]) return close();
+    if (changed()) return notify("Сначала сохраните или отмените правки профиля.", true);
+    close();
+    if (!online) {
+      draft.profiles[draft.profile] = name;
+      saved.profiles[draft.profile] = name;
+      try {
+        demoStorage().setItem(demoKey(draft.board, draft.profile), JSON.stringify(draft));
+      } catch {}
+      render();
+      return notify("Профиль переименован");
+    }
+    working(async () => {
+      const state = await bridge.run({ op: "renameProfile", profile: draft.profile, name });
+      load(state, true, true);
+      notify("Профиль переименован");
+    }, true);
+  };
 }
 function refresh() {
   guard(() => working(async () => load(await bridge.run({ op: "read" }), true, true)));
 }
 function save() {
-  if (!changed() || busy || locked) return;
+  if (!changed() || busy || locked || calRunning) return;
   const error = invalid();
   if (error) return notify(error, true);
   if (!online) {
@@ -545,23 +621,38 @@ function save() {
     }
     return;
   }
+  const sayo = draft.board.protocol === "SayoV2";
   const keys = dirtyKeys()
     .filter((k) => {
       const old = saved.keys.find((s) => s.row === k.row && s.col === k.col);
       return k.code !== old.code || !equal(k.travel, old.travel);
     })
     .map(({ row, col, code, travel }) => ({ row, col, code, travel }));
+  const codes = [];
+  if (!sayo && Array.isArray(draft.layers) && Array.isArray(saved.layers)) {
+    for (let layer = 0; layer < 4; layer++)
+      for (let i = 0; i < draft.keys.length; i++) {
+        const code = draft.layers[layer]?.[i];
+        if (code !== undefined && code !== saved.layers[layer]?.[i])
+          codes.push({ layer, row: draft.keys[i].row, col: draft.keys[i].col, code });
+      }
+  }
+  const system =
+    !sayo && draft.system_mode !== saved.system_mode ? draft.system_mode : null;
   const light = !equal(draft.light, saved.light) ? draft.light : null;
   const palette = !equal(draft.palette, saved.palette) ? draft.palette : null;
-  if (!keys.length && !light && !palette) {
+  const leds = !sayo && !equal(draft.leds, saved.leds) ? draft.leds : null;
+  if (!keys.length && !codes.length && system === null && !light && !palette && !leds) {
     rememberPresets(draft, draft);
     saved = structuredClone(draft);
     render();
-    return notify("Пороги уже совпадают. Модель сохранена в редакторе.");
+    return notify("Настройки уже совпадают. Модель сохранена в редакторе.");
   }
   const parts = [
-    keys.length ? "Клавиш с изменениями: " + keys.length : "",
-    light || palette ? "Подсветка" : "",
+    keys.length ? "Клавиш: " + keys.length : "",
+    codes.length ? "Назначений: " + codes.length : "",
+    leds ? "Индивидуальная подсветка" : light || palette ? "Подсветка" : "",
+    system !== null ? "Раскладка системы" : "",
   ].filter(Boolean);
   confirmAction(
     "Записать в клавиатуру?",
@@ -573,8 +664,11 @@ function save() {
           op: "apply",
           profile: draft.profile,
           keys,
+          codes,
+          system,
           light,
           palette,
+          leds,
         });
         load(result, true, true, draft);
         notify("Изменения записаны и проверены");
@@ -617,12 +711,15 @@ function bar() {
   $("#refresh").innerHTML = isHardware() ? icon("refresh", 18) : icon("plug", 18);
   $("#refresh").title = isHardware() ? "Обновить" : "Подключить";
   $("#refresh").setAttribute("aria-label", $("#refresh").title);
+  const calLock = calRunning || calBusy;
   $("#rate").hidden = !draft.hz;
-  $("#rate").disabled = busy || locked || !draft.rates.length;
+  $("#rate").disabled = busy || locked || calLock || !draft.rates.length;
   setText("#rate span:nth-child(2)", draft.hz + " Гц");
-  $("#profile").disabled = busy || locked;
-  $("#undo").disabled = !isDirty || busy;
-  $("#save").disabled = !isDirty || busy || locked;
+  $("#profile").disabled = busy || locked || calLock;
+  $("#undo").disabled = !isDirty || busy || calLock;
+  $("#save").disabled = !isDirty || busy || locked || calLock;
+  $("#device").disabled = calLock;
+  $("#refresh").disabled = calLock;
   $("#save").innerHTML = icon("save", 17) + (online ? "Применить" : "Сохранить");
   const error = invalid();
   $("#save").disabled ||= !!error;
@@ -655,36 +752,126 @@ function board() {
     .join("");
   paint();
 }
+const isSayo = () => draft?.board?.protocol === "SayoV2";
+const linuxKey = () => "mkod.linux." + modelId(draft.board) + "." + draft.profile;
+function ensureLinux() {
+  if (linuxLayers) return linuxLayers;
+  try {
+    const data = JSON.parse(localStorage.getItem(linuxKey()));
+    if (
+      Array.isArray(data) &&
+      data.length === 4 &&
+      data.every(
+        (layer) =>
+          Array.isArray(layer) &&
+          layer.length === draft.keys.length &&
+          layer.every((v) => Number.isInteger(v) && v >= 0 && v <= 65535),
+      )
+    )
+      linuxLayers = data;
+  } catch {}
+  if (!linuxLayers) linuxLayers = structuredClone(draft.layers);
+  return linuxLayers;
+}
+const shownLayers = () => (systemTab === "linux" ? ensureLinux() : draft.layers);
+function activeLayerCode(i) {
+  if (isSayo()) return draft.keys[i].code;
+  const layers = shownLayers();
+  return layers?.[customLayer]?.[i] ?? draft.keys[i].original;
+}
+function setActiveLayerCode(i, code) {
+  if (isSayo()) {
+    draft.keys[i].code = code;
+    return;
+  }
+  if (systemTab === "linux") {
+    const layers = ensureLinux();
+    layers[customLayer][i] = code;
+    try {
+      localStorage.setItem(linuxKey(), JSON.stringify(layers));
+    } catch {}
+  } else {
+    draft.layers[customLayer][i] = code;
+  }
+}
+const ledIndex = (k) => k.row * 21 + k.col;
+function codeChanged(i) {
+  const k = draft.keys[i];
+  if (isSayo()) return k.code !== k.original;
+  if (!draft.layers) return false;
+  if (draft.layers[0]?.[i] !== undefined && draft.layers[0][i] !== k.original) return true;
+  if (saved?.layers)
+    return draft.layers.some((layer, l) => layer[i] !== saved.layers[l]?.[i]);
+  return false;
+}
+function activeAdvanced(i) {
+  const rec = advancedRecords?.[i];
+  return rec && rec.type !== "NONE" ? rec : null;
+}
 function paint() {
   const l = draft.light;
   all(".key").forEach((btn, i) => {
     const k = draft.keys[i];
     const value = k.travel.mode ? k.travel.first : k.travel.press;
     const name = label(k.original);
-    const isSel = selection.has(i) && (tab === "travel" || tab === "map");
+    const isSel = selection.has(i) && ["travel", "custom", "advanced"].includes(tab);
     const hue = l.slot ? draft.palette[l.slot].join(",") : "";
+    const changedCode = codeChanged(i);
+    const adv = activeAdvanced(i);
     btn.setAttribute("aria-label", name + (k.original === 44 ? " " + k.col : ""));
     btn.setAttribute("aria-pressed", isSel);
     btn.classList.toggle("edited", !equal(k, saved.keys[i]));
-    btn.classList.toggle("values", showValues && tab === "travel");
-    btn.classList.toggle("remap", tab === "map" && k.code !== k.original);
-    const code = tab === "map" ? k.code : k.original;
+    btn.classList.toggle("values", tab === "travel" || tab === "test");
+    btn.classList.toggle("remap", tab === "custom" && changedCode);
+    btn.classList.toggle("codechanged", changedCode && tab !== "custom");
+    btn.classList.toggle("hasadv", !!adv && tab !== "advanced");
+    btn.classList.toggle("advset", tab === "advanced" && !!adv);
+    btn.classList.remove("cal0", "cal1", "cal2");
+    let code = k.original;
+    if (tab === "custom") code = activeLayerCode(i);
     btn.firstChild.innerHTML = cap(code, k.width);
     btn.classList.toggle("small", label(code).length > 4 && k.width <= 5);
-    btn.lastChild.textContent = tab === "map" ? name : mm(value);
+    btn.classList.toggle("mapped", tab === "custom" && code !== k.original);
+    if (tab === "travel") btn.lastChild.textContent = mm(value);
+    else if (tab === "test") btn.lastChild.textContent = mm3(peakValue(i));
+    else if (tab === "custom")
+      btn.lastChild.textContent = code !== k.original ? label(k.original) : "";
+    else if (tab === "advanced") btn.lastChild.textContent = adv ? adv.type : "";
+    else if (tab === "light") btn.lastChild.textContent = "";
+    else if (tab === "calibrate") {
+      const st = calFrame?.status?.[i] ?? 0;
+      btn.classList.toggle("cal0", st === 0);
+      btn.classList.toggle("cal1", st === 1);
+      btn.classList.toggle("cal2", st >= 2);
+      btn.lastChild.textContent = st >= 2 ? "NEW" : st === 1 ? "OK" : "—";
+    }
     btn.title =
       name +
       (draft.capabilities.actuation ? " · " + mm(value) + " мм" : "") +
-      (k.original !== k.code ? " → " + label(k.code) : "");
+      (tab === "custom" && code !== k.original ? " → " + label(code) : "") +
+      (k.original !== k.code ? " → " + label(k.code) : "") +
+      (adv ? " · " + adv.type : "");
     if (tab === "light") {
-      const c = hue ? "rgb(" + hue + ")" : "hsl(" + ((k.x * 6 + k.y * 3) % 360) + " 90% 60%)";
+      const led = draft.leds?.[ledIndex(k)];
+      const c =
+        led?.custom
+          ? `rgb(${led.r},${led.g},${led.b})`
+          : hue
+            ? "rgb(" + hue + ")"
+            : "hsl(" + ((k.x * 6 + k.y * 3) % 360) + " 90% 60%)";
+      btn.classList.toggle("custom-led", !!led?.custom);
       btn.style.setProperty("--led", c);
       btn.style.setProperty("--lit", l.power ? l.brightness + "%" : "0%");
       btn.style.setProperty("--speed", 5 - l.speed * 0.043 + "s");
-      btn.style.animationDelay = -(l.direction ? 60 - k.x : k.x) * 0.052 + "s";
+      btn.animationDelay = -(l.direction ? 60 - k.x : k.x) * 0.052 + "s";
+    } else {
+      btn.classList.remove("custom-led");
     }
   });
   $("#matrix").dataset.effect = l.effect;
+}
+function peakValue(i) {
+  return liveValues[i] || 0;
 }
 function choose(ids) {
   const next = new Set(draft.keys.flatMap((k, i) => (!ids || ids.includes(k.original) ? [i] : [])));
@@ -693,8 +880,7 @@ function choose(ids) {
   controls();
 }
 function toggleKey(i, add = !selection.has(i)) {
-  if (tab === "map") selection = new Set([i]);
-  else if (tab === "travel") {
+  if (["travel", "custom", "advanced"].includes(tab)) {
     if (add) selection.add(i);
     else selection.delete(i);
   } else return;
@@ -702,22 +888,57 @@ function toggleKey(i, add = !selection.has(i)) {
   controls();
 }
 const matrix = $("#matrix");
+function paintKeyLed(i, custom = true) {
+  if (!draft.leds || isSayo()) return;
+  const idx = ledIndex(draft.keys[i]);
+  if (idx < 0 || idx >= draft.leds.length) return;
+  if (custom) {
+    const [r, g, b] = colorArr(paintColor);
+    draft.leds[idx] = { r, g, b, custom: true };
+  } else {
+    draft.leds[idx] = { ...draft.leds[idx], custom: false };
+  }
+  paint();
+  bar();
+}
 matrix.addEventListener("pointerdown", (event) => {
   const btn = event.target.closest(".key");
-  if (!btn || event.button !== 0 || !["travel", "map"].includes(tab)) return;
+  if (!btn || event.button !== 0) return;
   const idx = +btn.dataset.index;
+  if (tab === "light") {
+    if (isSayo() || !draft.leds?.length) return;
+    lightingDrag = true;
+    matrix.setPointerCapture(event.pointerId);
+    paintKeyLed(idx, true);
+    return;
+  }
+  if (!["travel", "custom", "advanced"].includes(tab)) return;
   drag = { index: idx, add: !selection.has(idx) };
   matrix.setPointerCapture(event.pointerId);
   toggleKey(idx, drag.add);
 });
+matrix.addEventListener("contextmenu", (event) => {
+  if (tab !== "light") return;
+  const btn = event.target.closest(".key");
+  if (!btn) return;
+  event.preventDefault();
+  paintKeyLed(+btn.dataset.index, false);
+});
 matrix.addEventListener("pointermove", (event) => {
-  if (!drag || !event.buttons || tab !== "travel") return;
+  if (tab === "light") {
+    if (!lightingDrag || !event.buttons) return;
+    const btn = document.elementFromPoint(event.clientX, event.clientY)?.closest(".key");
+    if (btn) paintKeyLed(+btn.dataset.index, event.buttons === 2 ? false : true);
+    return;
+  }
+  if (!drag || !event.buttons || !["travel", "custom", "advanced"].includes(tab)) return;
   const btn = document.elementFromPoint(event.clientX, event.clientY)?.closest(".key");
   if (btn && +btn.dataset.index !== drag.index) {
     drag.index = +btn.dataset.index;
     toggleKey(drag.index, drag.add);
   }
 });
+matrix.addEventListener("pointerup", () => (lightingDrag = false));
 matrix.addEventListener("lostpointercapture", () => (drag = null));
 matrix.addEventListener("click", (e) => {
   const btn = e.target.closest(".key");
@@ -749,8 +970,7 @@ function tools() {
         <button id="all" aria-pressed="${selection.size === draft.keys.length}">Все</button>
         <button id="clear" class="plain" ${selection.size ? "" : "disabled"}>Снять выбор</button>
       </div>
-      <div class="spacer"></div>
-      <label for="values">Показать значения</label>${switchButton("values", showValues, "Показать значения")}`;
+      <div class="spacer"></div><span class="tool-note">Значения хода показаны на клавишах</span>`;
     for (const [id, group] of [
       ["#wasd", WASD],
       ["#arrows", arrows],
@@ -760,24 +980,71 @@ function tools() {
     }
     $("#all").onclick = () => choose();
     $("#clear").onclick = () => choose([]);
-    $("#values").onclick = () => {
-      showValues = !showValues;
+  } else if (tab === "custom") {
+    const layerNames = ["Main", "Fn1", "Fn2", "Fn3"];
+    const linux = systemTab === "linux";
+    row.innerHTML = `<div class="layer-tabs">${layerNames
+      .map(
+        (name, i) =>
+          `<button class="layer-btn" data-layer="${i}" aria-pressed="${i === customLayer}" ${isSayo() && i ? "disabled" : ""}>${name}</button>`,
+      )
+      .join("")}</div><i class="divider"></i><div class="sys-tabs">${[
+      ["win", "WIN"],
+      ["mac", "MAC"],
+      ["linux", "LINUX"],
+    ]
+      .map(
+        ([id, name]) =>
+          `<button class="sys-btn" data-sys="${id}" aria-pressed="${systemTab === id}" ${isSayo() ? "disabled" : ""}>${name}</button>`,
+      )
+      .join("")}</div><div class="spacer"></div><span class="tool-note">${
+      linux
+        ? "Локальный слой Linux — хранится в MKOD, запись в клавиатуру отдельной кнопкой"
+        : "Слой " + layerNames[customLayer] + " · выбрано: " + selection.size
+    }</span><button id="clearSel" class="plain" ${selection.size ? "" : "disabled"}>Снять выбор</button>`;
+    all(".layer-btn").forEach(
+      (b) =>
+        (b.onclick = () => {
+          customLayer = +b.dataset.layer;
+          render();
+        }),
+    );
+    all(".sys-btn").forEach(
+      (b) =>
+        (b.onclick = () => {
+          const target = b.dataset.sys;
+          if (target === "linux") {
+            if (systemTab !== "linux") ensureLinux();
+            systemTab = "linux";
+            render();
+          } else chooseSystem(target === "mac" ? 1 : 0);
+        }),
+    );
+    if ($("#clearSel")) $("#clearSel").onclick = () => {
+      selection.clear();
       paint();
-      tools();
+      controls();
     };
-  } else if (tab === "map") {
-    row.innerHTML = icon("select") + "Выберите клавишу, затем назначьте ей новое действие.";
+  } else if (tab === "advanced") {
+    row.innerHTML = `<div class="count">${icon("select")}<span>Выбрано <b>${selection.size}</b></span></div><i class="divider"></i><span class="tool-note">Выберите режим в списке, затем клавиши на макете (для парных режимов — две клавиши)</span><button id="clearSel" class="plain" ${selection.size ? "" : "disabled"}>Снять выбор</button>`;
+    $("#clearSel").onclick = () => {
+      selection.clear();
+      paint();
+      controls();
+    };
   } else if (tab === "light") {
     row.innerHTML =
       icon("eye") +
-      "Предпросмотр подсветки клавиш<div class='spacer'></div><label for='power'>Подсветка</label>" +
+      "ЛКМ — закрасить клавишу, ПКМ — вернуть эффект<div class='spacer'></div><label for='power'>Подсветка</label>" +
       switchButton("power", draft.light.power > 0, "Подсветка");
     $("#power").onclick = () => {
       draft.light.power = draft.light.power ? 0 : saved.light.power || 3;
       render();
     };
+  } else if (tab === "calibrate") {
+    row.innerHTML = `${icon("pulse")}Калибровка магнитных датчиков и автоматическая подстройка свитчей`;
   } else {
-    row.innerHTML = `${icon("pulse")}${isHardware() ? "Нажимайте клавиши для проверки датчиков." : "Нажмите клавишу на макете, чтобы проверить индикацию."}<div class="spacer"></div><button id="resetTest">${icon("refresh", 15)}Сбросить</button>`;
+    row.innerHTML = `${icon("pulse")}${isHardware() ? "Нажимайте клавиши для проверки датчиков. Точность 0,001 мм." : "Нажмите клавишу на макете, чтобы проверить индикацию."}<div class="spacer"></div><button id="resetTest">${icon("refresh", 15)}Сбросить</button>`;
     $("#resetTest").onclick = () => {
       peak = 0;
       showDepth(draft.keys.map(() => 0));
@@ -944,7 +1211,7 @@ function openHub() {
   window.scrollTo(0, 0);
 }
 function backToBoard() {
-  tab = draft.capabilities.actuation ? "travel" : "map";
+  tab = draft.capabilities.actuation ? "travel" : draft.capabilities.remap ? "custom" : "test";
   render();
   window.scrollTo(0, 0);
 }
@@ -962,7 +1229,7 @@ function drawHub() {
   setText(
     "#hubDesc",
     draft.capabilities.actuation
-      ? "Выберите модель, чтобы настроить порог срабатывания и Rapid Trigger."
+      ? "Выберите свитч — его ход и профиль срабатывания применятся к клавишам."
       : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
   );
   setText("#matches", `Найдено ${match.length} из ${switches.length}`);
@@ -976,7 +1243,7 @@ function drawHub() {
         ) => `<button class="tile-card" data-sw="${i}" aria-pressed="${active.has(sw.id)}" style="--tint:${sw.stem}">
     <div class="sample">${switchArt(sw)}${active.has(sw.id) ? icon("check") : ""}</div>
     <small>${escapeHtml(sw.brand)}</small><b>${escapeHtml(sw.name)}</b>
-    <div class="spec"><span>${mm(sw.travel)} мм</span><span>${styles[sw.style].name}</span></div>
+    <div class="spec"><span>${mm(sw.travel)} мм</span></div>
     </button>`,
       )
       .join("") ||
@@ -1000,28 +1267,26 @@ function initHub() {
 }
 function switchDialog(sw) {
   const canApply = draft.capabilities.actuation && !locked;
-  const intro = `<div class="preview" style="--tint:${sw.stem}">${switchArt(sw, "detail")}<div><small>Справочный ход</small><strong>${mm(sw.travel)} мм</strong><small>Профиль MKOD · ${styles[sw.style].name}</small></div></div>`;
+  const intro = `<div class="preview" style="--tint:${sw.stem}">${switchArt(sw, "detail")}<div><small>Справочный ход</small><strong>${mm(sw.travel)} мм</strong><small>${escapeHtml(sw.brand)}</small></div></div>`;
   const note =
-    "<p>Профиль задаёт пороги в пределах калибровки клавиатуры. Физическую совместимость свитча проверьте отдельно.</p>";
+    "<p>Ход свитча задаёт рабочий предел клавиш. Пороги проверяются по калибровке клавиатуры; физическую совместимость свитча проверьте отдельно.</p>";
   dialog(
     sw.brand + " " + sw.name,
     intro +
       (!canApply
         ? "<p>Для этого устройства доступен только просмотр. Настройки срабатывания недоступны.</p>"
         : `<div class="preset-fields"><label>Клавиши<select id="scope"><option value="all">Все клавиши (${draft.keys.length})</option><option value="selected" ${!selection.size ? "disabled" : ""}>Выбранные (${selection.size})</option></select></label>
-    <label>Профиль<select id="presetMode">${styles.map((p, i) => `<option value="${i}" ${i === sw.style ? "selected" : ""}>${p.name}</option>`).join("")}</select></label>
     <label>Срабатывание, мм<input type="number" inputmode="decimal" id="presetPress" step="${draft.step / 1000}" min="${draft.step / 1000}"></label>
     <p id="limits"></p></div><div id="summary"></div>${note}
     <div class="dialog-buttons"><button id="cancelPreset">Назад</button><button id="setPreset" class="primary">В редактор ${icon("right", 16)}</button></div>`),
   );
   if (!canApply) return;
-  const mode = $("#presetMode"),
-    press = $("#presetPress"),
+  const press = $("#presetPress"),
     scope = $("#scope"),
     submit = $("#setPreset");
   const targets = () => (scope.value === "all" ? draft.keys : selected());
-  const profile = () => profileFor(sw, +mode.value);
-  const targetRange = (k) => online ? Math.min(sw.travel, k.hwRange ?? k.range) : sw.travel;
+  const base = hubProfile(sw.travel, draft.step);
+  const targetRange = (k) => (online ? Math.min(sw.travel, k.hwRange ?? k.range) : sw.travel);
   function preview() {
     const keys = targets();
     const limit = Math.min(...keys.map(targetRange));
@@ -1037,7 +1302,7 @@ function switchDialog(sw) {
     try {
       if (!Number.isFinite(value) || !press.validity.valid)
         throw Error("Укажите порог с шагом " + mm(draft.step) + " мм.");
-      const t = presetTravel({ ...profile(), press: value }, limit, draft.step);
+      const t = presetTravel({ ...base, press: value }, limit, draft.step);
       setText(
         "#summary",
         `Rapid Trigger · ${t.mode ? mm(t.down) + " / " + mm(t.up) + " мм" : "выкл."}   ·   Мёртвые зоны · ${mm(t.top)} / ${mm(t.bottom)} мм`,
@@ -1048,11 +1313,7 @@ function switchDialog(sw) {
       setText("#summary", errorText(e));
     }
   }
-  mode.onchange = () => {
-    setText(".preview small:last-child", "Профиль MKOD · " + profile().name);
-    press.value = (Math.round(profile().press / draft.step) * draft.step) / 1000;
-    preview();
-  };
+  press.value = (Math.round(base.press / draft.step) * draft.step) / 1000;
   scope.onchange = press.oninput = preview;
   $("#cancelPreset").onclick = close;
   submit.onclick = () => {
@@ -1074,9 +1335,8 @@ function switchDialog(sw) {
         : "Профиль добавлен в деморежиме.",
     );
   };
-  mode.onchange();
+  preview();
 }
-
 function travelPanel() {
   const keys = selected();
   if (!keys.length) {
@@ -1148,46 +1408,162 @@ function travelPanel() {
     };
 }
 
-function mapPanel() {
-  const key = selected()[0];
-  const lockedFn = !key.mappable || key.original === 61697 || key.code === 61697;
-  const groups = [
-    ["Буквы и цифры", [...Array(36)].map((_, i) => i + 4)],
-    [
-      "Символы и управление",
-      [
-        40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 224, 225, 226, 227, 228,
-        229, 230, 231,
-      ],
-    ],
-    ["Функции и навигация", [...Array(25)].map((_, i) => i + 58)],
-  ];
-  $("#panel").innerHTML = `<article class="mapping">${cardHead("keys", "Назначение")}
-    <div class="mapping-pair"><kbd>${escapeHtml(label(key.original))}</kbd>${icon("arrow", 18, 90)}<kbd>${escapeHtml(label(key.code))}</kbd></div>
-    <button id="factory" ${lockedFn || key.code === key.original ? "disabled" : ""}>${icon("undo", 16)}По умолчанию</button></article>
-    <article class="map-options">${
-      lockedFn
-        ? key.mappable
-          ? "Клавиша Fn защищена от переназначения."
-          : "Сложное назначение защищено от перезаписи."
-        : groups
-            .map(
-              ([title, keys]) =>
-                `<h3>${title}</h3><div>${keys.map((n) => `<button data-code="${n}" title="${n >= 224 ? (n < 228 ? "Левый " : "Правый ") : ""}${escapeHtml(label(n))}" aria-pressed="${n === key.code}">${escapeHtml(label(n))}${n >= 224 ? (n < 228 ? " L" : " R") : ""}</button>`).join("")}</div>`,
-            )
-            .join("")
-    }</article>`;
-  all("[data-code]").forEach(
+async function chooseSystem(mode) {
+  const target = mode === 1 ? "mac" : "win";
+  if (systemTab === target && draft.system_mode === mode) return;
+  if (draft.system_mode === mode) {
+    systemTab = target;
+    render();
+    return;
+  }
+  if (!online) {
+    draft.system_mode = mode;
+    systemTab = target;
+    render();
+    notify("Системная раскладка изменена. Сохраните профиль.");
+    return;
+  }
+  guard(() =>
+    working(async () => {
+      const state = await bridge.run({
+        op: "apply",
+        profile: draft.profile,
+        keys: [],
+        codes: [],
+        system: mode,
+        light: null,
+        palette: null,
+        leds: null,
+      });
+      load(state, true, true);
+      systemTab = target;
+      render();
+      notify("Системная раскладка переключена");
+    }, true),
+  );
+}
+function customPanel() {
+  const idxs = [...selection];
+  if (isSayo()) {
+    if (!idxs.length) {
+      $("#panel").innerHTML =
+        `<div class="empty">${icon("select", 32)}<h2>Выберите клавишу</h2><span>Для O3C доступны обычные назначения FN0.</span></div>`;
+      return;
+    }
+    const key = draft.keys[idxs[0]];
+    const options = KEYCODE_GROUPS.flatMap((g) => g.codes)
+      .filter((c) => (c.code >= 4 && c.code <= 82) || (c.code >= 224 && c.code <= 231))
+      .filter((c) => !key.original || c.code !== 0xf101);
+    $("#panel").innerHTML = `<article class="mapping">${cardHead("keys", "Назначение O3C")}
+      <div class="mapping-pair"><kbd>${escapeHtml(label(key.original))}</kbd>${icon("arrow", 18, 90)}<kbd>${escapeHtml(label(key.code))}</kbd></div>
+      <button id="factory" ${key.code === key.original || !key.mappable ? "disabled" : ""}>${icon("undo", 16)}По умолчанию</button></article>
+      <article class="map-options"><div class="keypick-grid">${options
+        .map(
+          (c) =>
+            `<button data-pick-code="${c.code}" aria-pressed="${c.code === key.code}">${escapeHtml(c.label)}</button>`,
+        )
+        .join("")}</div></article>`;
+    all("[data-pick-code]").forEach(
+      (b) =>
+        (b.onclick = () => {
+          if (!key.mappable) return notify("Эта клавиша защищена от переназначения.", true);
+          key.code = +b.dataset.pickCode;
+          render();
+        }),
+    );
+    $("#factory").onclick = () => {
+      key.code = key.original;
+      render();
+    };
+    return;
+  }
+  const linux = systemTab === "linux";
+  if (linux) ensureLinux();
+  if (!idxs.length) {
+    $("#panel").innerHTML =
+      `<div class="empty">${icon("select", 32)}<h2>Выберите клавиши для Custom Key</h2><span>${
+        linux
+          ? "Это локальный слой Linux: правки хранятся в MKOD и записываются в клавиатуру отдельной кнопкой."
+          : "Нажмите на клавишу или несколько клавиш, затем выберите код из каталога."
+      }</span></div>`;
+    return;
+  }
+  const first = idxs[0];
+  const firstCode = activeLayerCode(first);
+  const mixed = idxs.some((i) => activeLayerCode(i) !== firstCode);
+  const layers = shownLayers();
+  const currentCode = activeLayerCode(first);
+  const options = KEYCODE_GROUPS.map(
+    (g) =>
+      `<h3>${escapeHtml(g.name)}</h3><div class="keypick-grid">${g.codes
+        .map(
+          (c) =>
+            `<button data-pick-code="${c.code}" title="${escapeHtml(c.title)}" aria-pressed="${!mixed && c.code === currentCode}">${escapeHtml(c.label)}</button>`,
+        )
+        .join("")}</div>`,
+  ).join("");
+  const layerNames = ["Main", "Fn1", "Fn2", "Fn3"];
+  $("#panel").innerHTML = `
+    <article class="mapping">${cardHead("keys", "Custom Key · " + layerNames[customLayer])}
+      <div class="mapping-pair"><kbd>${escapeHtml(label(draft.keys[first].original))}</kbd>${icon("arrow", 18, 90)}<kbd>${mixed ? "Разные" : escapeHtml(label(currentCode))}</kbd></div>
+      <p>Клавиш выбрано: ${idxs.length}${linux ? " · слой Linux (локально)" : ""}</p>
+      <div class="mapping-actions"><button id="layerDefault">${icon("undo", 16)}Сбросить на слой</button>
+      ${
+        linux
+          ? `<button id="linuxToBoard" class="primary">${icon("save", 16)}Записать слой Linux в клавиатуру</button><button id="linuxReset" class="plain">Взять из текущей раскладки</button>`
+          : ""
+      }</div>
+    </article>
+    <article class="map-options keypick">${options}</article>`;
+  all("[data-pick-code]").forEach(
     (b) =>
       (b.onclick = () => {
-        key.code = +b.dataset.code;
+        const code = +b.dataset.pickCode;
+        for (const i of idxs) {
+          setActiveLayerCode(i, code);
+          // Fn switch: higher layers at this physical key must stay transparent so the layer can release.
+          if ((code === 0xf101 || code === 0xf102 || code === 0xf103) && !linux) {
+            for (let l = customLayer + 1; l < 4; l++) {
+              if (l < layers.length) layers[l][i] = 1;
+            }
+          }
+        }
+        if (linux) {
+          try {
+            localStorage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
+          } catch {}
+        }
         render();
       }),
   );
-  $("#factory").onclick = () => {
-    key.code = key.original;
+  $("#layerDefault").onclick = () => {
+    for (const i of idxs) {
+      const def = customLayer === 0 && !linux ? draft.keys[i].original : 1;
+      setActiveLayerCode(i, customLayer === 0 && linux ? draft.keys[i].original : def);
+    }
+    if (linux) {
+      try {
+        localStorage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
+      } catch {}
+    }
     render();
   };
+  if (linux) {
+    $("#linuxToBoard").onclick = () =>
+      guard(() => {
+        draft.layers = structuredClone(ensureLinux());
+        systemTab = draft.system_mode === 1 ? "mac" : "win";
+        render();
+        notify("Слой Linux перенесён в редактор. Нажмите «Применить» для записи.");
+      });
+    $("#linuxReset").onclick = () => {
+      linuxLayers = structuredClone(draft.layers);
+      try {
+        localStorage.setItem(linuxKey(), JSON.stringify(linuxLayers));
+      } catch {}
+      render();
+    };
+  }
 }
 function lightPanel() {
   const light = draft.light;
@@ -1197,6 +1573,7 @@ function lightPanel() {
     (_, i) =>
       `<option value="${i}" ${light.effect === i ? "selected" : ""}>${names[i] || "Эффект " + (i + 1)}</option>`,
   ).join("");
+  const customCount = draft.leds?.filter((l) => l.custom).length || 0;
   $("#panel").innerHTML = `
     <article>${cardHead("sun", "Эффект")}
       <label class="stack">Режим<select id="effect">${effects}</select></label>
@@ -1206,6 +1583,11 @@ function lightPanel() {
     <article>${cardHead("layers", "Палитра")}
       <div id="swatches">${draft.palette.map((color, i) => `<button data-color="${i}" style="--color:${rgbHex(color)}" aria-label="${i ? "Цвет " + i : "Радуга"}" aria-pressed="${i === light.slot}"></button>`).join("")}</div>
       ${light.slot === 0 ? "<p>Радуга</p>" : `<label class="picker">Изменить цвет <span id="hex">${rgbHex(draft.palette[light.slot])}</span><input type="color" id="color" value="${rgbHex(draft.palette[light.slot])}"></label>`}
+    </article>
+    <article class="per-key-light">${cardHead("layers", "Индивидуальная подсветка")}
+      <p>Нажмите или проведите мышью по клавише, чтобы задать её собственный цвет. Правый клик возвращает клавишу к эффекту.</p>
+      <div class="paint-row"><label class="picker">Цвет кисти <span id="paintHex">${paintColor}</span><input type="color" id="paintColor" value="${paintColor}" aria-label="Цвет кисти"></label>
+      <span class="tool-note">Индивидуальных цветов: ${customCount}</span><button id="clearLeds" class="plain">${icon("undo", 15)}Очистить все</button></div>
     </article>`;
   $("#direction").value = light.direction;
   $("#effect").onchange = (e) => {
@@ -1220,6 +1602,7 @@ function lightPanel() {
     (b) =>
       (b.onclick = () => {
         light.slot = +b.dataset.color;
+        if (light.slot) paintColor = rgbHex(draft.palette[light.slot]);
         render();
       }),
   );
@@ -1231,15 +1614,496 @@ function lightPanel() {
       bar();
       paint();
     };
+  $("#paintColor").oninput = (e) => {
+    paintColor = e.target.value;
+    setText("#paintHex", paintColor);
+  };
+  $("#clearLeds").onclick = () => {
+    if (!draft.leds?.length) return;
+    draft.leds = draft.leds.map((l) => ({ ...l, custom: false }));
+    render();
+    notify("Индивидуальные цвета очищены. Нажмите «Применить» для записи.");
+  };
   bindFields();
 }
+const ADV_TYPES = ["SOCD", "DKS", "MPT", "MT", "TGL", "END", "RS"];
+const advStorageKey = () => "mkod.adv." + modelId(draft.board) + "." + draft.profile;
+function emptyAdvanced() {
+  return draft.keys.map((k) => ({ row: k.row, col: k.col, mode: 0, type: "NONE" }));
+}
+function persistAdvanced() {
+  try {
+    localStorage.setItem(advStorageKey(), JSON.stringify(advancedRecords));
+  } catch {}
+}
+async function loadAdvanced() {
+  if (advancedRecords || advancedLoading) return;
+  advancedLoading = true;
+  try {
+    if (online && !isSayo()) {
+      advancedRecords = await bridge.run({ op: "advancedRead" });
+    } else if (online) {
+      advancedRecords = emptyAdvanced();
+    } else {
+      let stored = null;
+      try {
+        stored = JSON.parse(localStorage.getItem(advStorageKey()));
+      } catch {}
+      advancedRecords =
+        Array.isArray(stored) && stored.length === draft.keys.length
+          ? stored
+          : emptyAdvanced();
+    }
+  } catch (e) {
+    advancedRecords = emptyAdvanced();
+    notify(errorText(e), true);
+  } finally {
+    advancedLoading = false;
+  }
+  if (tab === "advanced") {
+    paint();
+    controls();
+  }
+}
+const advNum = (id, fallback = 0) => {
+  const el = $("#" + id);
+  if (!el) return fallback;
+  const n = Number(String(el.value).trim().replace(",", "."));
+  return Number.isFinite(n) ? n : fallback;
+};
+function advKeySelect(id, value) {
+  return `<label class="adv-field"><span>Клавиша</span><select id="${id}">${keyCodeOptions(value)}</select></label>`;
+}
+function advNumber(id, label, value, min, max, step) {
+  return `<label class="adv-field"><span>${label}</span><input id="${id}" type="number" inputmode="decimal" value="${value}" min="${min}" max="${max}" step="${step}"></label>`;
+}
+function advancedPanel() {
+  if (!advancedRecords) {
+    $("#panel").innerHTML =
+      `<div class="empty">${icon("pulse", 32)}<h2>Чтение Advanced Key…</h2><span>Запрашиваю назначения клавиатуры.</span></div>`;
+    if (!advancedLoading) void loadAdvanced();
+    return;
+  }
+  const idxs = [...selection];
+  const pair = ["SOCD", "RS"].includes(advancedMode);
+  const needed = pair ? 2 : 1;
+  const ready = idxs.length === needed;
+  const keys = idxs.map((i) => draft.keys[i]);
+  const first = keys[0];
+  const rec = ready ? activeAdvanced(idxs[0]) : null;
+  const sameType = rec && rec.type === advancedMode;
+  const original = first?.original || 4;
+  const assigned = advancedRecords.filter((r) => r && r.type && r.type !== "NONE");
+  const modes = ADV_TYPES.map(
+    (t) =>
+      `<button class="adv-mode" data-adv-mode="${t}" aria-pressed="${advancedMode === t}">${t}</button>`,
+  ).join("");
+  let form = "";
+  if (!ready) {
+    form = `<div class="adv-hint">Выберите ${needed === 2 ? "две клавиши" : "одну клавишу"} на макете для режима ${advancedMode}. Сейчас выбрано: ${idxs.length}.</div>`;
+  } else if (advancedMode === "SOCD" || advancedMode === "RS") {
+    const [k1, k2] = keys;
+    const kc = sameType ? rec.keycodes : [k1.original, k2.original];
+    const delay = sameType && rec.delay !== undefined ? rec.delay : 0;
+    form =
+      `<div class="adv-grid">${advKeySelect("adv-k0", kc[0])}${advKeySelect("adv-k1", kc[1])}${advNumber("adv-delay", "Задержка, мс", delay, 0, 50, 1)}` +
+      (advancedMode === "SOCD"
+        ? `<label class="adv-field"><span>Режим SOCD</span><select id="adv-socd-mode">
+            <option value="0" ${sameType && rec.socdMode === 0 ? "selected" : ""}>Нейтральный — оба отпущены</option>
+            <option value="1" ${sameType && rec.socdMode === 1 ? "selected" : ""}>Приоритет первой клавиши</option>
+            <option value="2" ${sameType && rec.socdMode === 2 ? "selected" : ""}>Приоритет второй клавиши</option>
+            <option value="3" ${sameType && rec.socdMode === 3 ? "selected" : ""}>Побеждает последняя нажатая</option>
+          </select></label>`
+        : "") +
+      `</div>`;
+  } else if (advancedMode === "DKS") {
+    const kc = sameType ? rec.keycodes : [original, original, original, original];
+    const masks = sameType ? rec.travels : [1, 2, 4, 24];
+    const dbs = sameType ? rec.deadzones : [1500, 3000];
+    form =
+      `<div class="adv-grid">${[0, 1, 2, 3].map((i) => advKeySelect("adv-k" + i, kc[i])).join("")}${[
+        0, 1, 2, 3,
+      ]
+        .map((i) =>
+          advNumber("adv-mask" + i, `Зона ${i + 1} (маска)`, masks[i], 0, 255, 1),
+        )
+        .join("")}${advNumber("adv-db0", "Мёртвая зона мин., мм", dbs[0] / 1000, 0.1, 3.3, 0.1)}${advNumber("adv-db1", "Мёртвая зона макс., мм", dbs[1] / 1000, 0.1, 3.3, 0.1)}</div>`;
+  } else if (advancedMode === "MPT") {
+    const kc = sameType ? rec.keycodes : [original, original, original];
+    const d = sameType ? rec.depths : [500, 1000, 1500];
+    form =
+      `<div class="adv-grid">${[0, 1, 2].map((i) => advKeySelect("adv-k" + i, kc[i])).join("")}${[
+        0, 1, 2,
+      ]
+        .map((i) => advNumber("adv-d" + i, `Глубина ${i + 1}, мм`, d[i] / 1000, 0.1, 3.3, 0.1))
+        .join("")}</div>`;
+  } else if (advancedMode === "MT") {
+    const kc = sameType ? rec.keycodes : [original, original];
+    const time = sameType ? rec.time : 200;
+    form = `<div class="adv-grid">${advKeySelect("adv-k0", kc[0])}${advKeySelect("adv-k1", kc[1])}${advNumber("adv-time", "Удержание, мс", time, 1, 65535, 1)}</div>`;
+  } else if (advancedMode === "TGL") {
+    const kc = sameType ? rec.keycode : original;
+    const time = sameType ? rec.time : 200;
+    form = `<div class="adv-grid">${advKeySelect("adv-k0", kc)}${advNumber("adv-time", "Удержание, мс", time, 1, 65535, 1)}</div>`;
+  } else if (advancedMode === "END") {
+    const kc = sameType ? rec.keycodes : [original, original];
+    const delay = sameType ? rec.delay : 100;
+    form = `<div class="adv-grid">${advKeySelect("adv-k0", kc[0])}${advKeySelect("adv-k1", kc[1])}${advNumber("adv-delay", "Задержка, мс", delay, 1, 65535, 1)}</div>`;
+  }
+  $("#panel").innerHTML = `
+    <div class="adv-layout">
+      <div class="adv-modes">${modes}</div>
+      <div class="adv-editor">
+        <div class="adv-head"><h2>${advancedMode}</h2><span class="tool-note">${ready ? keys.map((k) => label(k.original)).join(" + ") : "выберите клавиши на макете"}</span></div>
+        ${form}
+        <div class="dialog-buttons adv-actions">
+          <button id="advApply" class="primary" ${ready ? "" : "disabled"}>${icon("save", 16)}Применить</button>
+          <button id="advClear" ${ready && idxs.some((i) => activeAdvanced(i)) ? "" : "disabled"}>${icon("undo", 16)}Очистить назначение</button>
+        </div>
+        ${
+          assigned.length
+            ? `<div class="adv-list"><h3>Назначено на клавиатуре: ${assigned.length}</h3>${assigned
+                .map(
+                  (r) =>
+                    `<button class="plain adv-existing" data-adv-row="${r.row}" data-adv-col="${r.col}">${escapeHtml(label(draft.keys.find((k) => k.row === r.row && k.col === r.col)?.original || 0))} — ${r.type}</button>`,
+                )
+                .join("")}</div>`
+            : ""
+        }
+      </div>
+    </div>`;
+  all("[data-adv-mode]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        advancedMode = b.dataset.advMode;
+        render();
+      }),
+  );
+  all("[data-adv-row]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const i = draft.keys.findIndex(
+          (k) => k.row === +b.dataset.advRow && k.col === +b.dataset.advCol,
+        );
+        if (i >= 0) selection = new Set([i]);
+        render();
+      }),
+  );
+  if (!ready) return;
+  $("#advClear").onclick = () => {
+    const i = idxs[0];
+    const key = draft.keys[i];
+    runAdvanced(
+      { op: "advancedClear", row: key.row, col: key.col },
+      () => {
+        advancedRecords[i] = { row: key.row, col: key.col, mode: 0, type: "NONE" };
+      },
+    );
+  };
+  $("#advApply").onclick = () => {
+    const key = draft.keys[idxs[0]];
+    const key2 = pair ? draft.keys[idxs[1]] : null;
+    let command, local;
+    try {
+      if (advancedMode === "SOCD" || advancedMode === "RS") {
+        const keycodes = [+$("#adv-k0").value, +$("#adv-k1").value];
+        const delay = Math.round(advNum("adv-delay", 0));
+        if (!keycodes[0] || !keycodes[1]) throw Error("Назначьте обе выходные клавиши.");
+        if (delay < 0 || delay > 50) throw Error("Задержка 0–50 мс.");
+        const mode = advancedMode === "SOCD" ? +$("#adv-socd-mode").value : undefined;
+        command =
+          advancedMode === "SOCD"
+            ? {
+                op: "advancedSet",
+                row: key.row,
+                col: key.col,
+                record: {
+                  type: "SOCD",
+                  pairedRow: key2.row,
+                  pairedCol: key2.col,
+                  keycodes,
+                  delay,
+                  mode,
+                },
+              }
+            : {
+                op: "advancedSet",
+                row: key.row,
+                col: key.col,
+                record: {
+                  type: "RS",
+                  pairedRow: key2.row,
+                  pairedCol: key2.col,
+                  keycodes,
+                  delay,
+                },
+              };
+        local = () => {
+          const modes = [[0, 0], [1, 2], [2, 1], [3, 3]][mode || 0];
+          const i1 = draft.keys.findIndex((k) => k.row === key2.row && k.col === key2.col);
+          advancedRecords[idxs[0]] = {
+            row: key.row,
+            col: key.col,
+            mode: 6,
+            type: "SOCD",
+            pairedRow: key2.row,
+            pairedCol: key2.col,
+            keycodes,
+            delay,
+            socdMode: modes[0],
+          };
+          advancedRecords[i1] = {
+            row: key2.row,
+            col: key2.col,
+            mode: 6,
+            type: "SOCD",
+            pairedRow: key.row,
+            pairedCol: key.col,
+            keycodes: [keycodes[1], keycodes[0]],
+            delay,
+            socdMode: modes[1],
+          };
+          if (advancedMode === "RS") {
+            advancedRecords[idxs[0]] = {
+              row: key.row,
+              col: key.col,
+              mode: 7,
+              type: "RS",
+              pairedRow: key2.row,
+              pairedCol: key2.col,
+              keycodes,
+              delay,
+            };
+            advancedRecords[i1] = {
+              row: key2.row,
+              col: key2.col,
+              mode: 7,
+              type: "RS",
+              pairedRow: key.row,
+              pairedCol: key.col,
+              keycodes: [keycodes[1], keycodes[0]],
+              delay,
+            };
+          }
+        };
+      } else if (advancedMode === "DKS") {
+        const keycodes = [0, 1, 2, 3].map((i) => +$("#adv-k" + i).value);
+        const travels = [0, 1, 2, 3].map((i) => Math.max(0, Math.min(255, Math.round(advNum("adv-mask" + i, 0)))));
+        const deadzones = [Math.round(advNum("adv-db0", 1.5) * 1000), Math.round(advNum("adv-db1", 3) * 1000)];
+        if (!(deadzones[0] >= 100 && deadzones[0] < deadzones[1] && deadzones[1] <= 3300))
+          throw Error("Мёртвые зоны DKS: 0,1–3,3 мм, минимум < максимум.");
+        command = { op: "advancedSet", row: key.row, col: key.col, record: { type: "DKS", keycodes, travels, deadzones } };
+        local = () => {
+          advancedRecords[idxs[0]] = { row: key.row, col: key.col, mode: 1, type: "DKS", keycodes, travels, deadzones };
+        };
+      } else if (advancedMode === "MPT") {
+        const keycodes = [0, 1, 2].map((i) => +$("#adv-k" + i).value);
+        const depths = [0, 1, 2].map((i) => Math.round(advNum("adv-d" + i, 0.5 + i * 0.5) * 1000));
+        if (!(depths[0] > 0 && depths[0] < depths[1] && depths[1] < depths[2]))
+          throw Error("Глубины MPT должны строго возрастать.");
+        command = { op: "advancedSet", row: key.row, col: key.col, record: { type: "MPT", keycodes, depths } };
+        local = () => {
+          advancedRecords[idxs[0]] = { row: key.row, col: key.col, mode: 2, type: "MPT", keycodes, depths };
+        };
+      } else if (advancedMode === "MT") {
+        const keycodes = [+$("#adv-k0").value, +$("#adv-k1").value];
+        const time = Math.round(advNum("adv-time", 200));
+        if (!keycodes[0] || !keycodes[1]) throw Error("Назначьте обе выходные клавиши.");
+        command = { op: "advancedSet", row: key.row, col: key.col, record: { type: "MT", keycodes, time } };
+        local = () => {
+          advancedRecords[idxs[0]] = { row: key.row, col: key.col, mode: 3, type: "MT", keycodes, time };
+        };
+      } else if (advancedMode === "TGL") {
+        const keycode = +$("#adv-k0").value;
+        const time = Math.round(advNum("adv-time", 200));
+        if (!keycode) throw Error("Назначьте выходную клавишу.");
+        command = { op: "advancedSet", row: key.row, col: key.col, record: { type: "TGL", keycode, time } };
+        local = () => {
+          advancedRecords[idxs[0]] = { row: key.row, col: key.col, mode: 4, type: "TGL", keycode, time };
+        };
+      } else if (advancedMode === "END") {
+        const keycodes = [+$("#adv-k0").value, +$("#adv-k1").value];
+        const delay = Math.round(advNum("adv-delay", 100));
+        if (!keycodes[0] || !keycodes[1]) throw Error("Назначьте обе выходные клавиши.");
+        command = { op: "advancedSet", row: key.row, col: key.col, record: { type: "END", keycodes, delay } };
+        local = () => {
+          advancedRecords[idxs[0]] = { row: key.row, col: key.col, mode: 5, type: "END", keycodes, delay };
+        };
+      }
+    } catch (e) {
+      return notify(errorText(e), true);
+    }
+    runAdvanced(command, local);
+  };
+}
+function runAdvanced(command, local) {
+  const target = draft.profile;
+  if (!online) {
+    local();
+    persistAdvanced();
+    render();
+    notify("Advanced Key сохранён в деморежиме");
+    return;
+  }
+  working(async () => {
+    await bridge.run(command);
+    advancedRecords = await bridge.run({ op: "advancedRead" });
+    render();
+    notify("Advanced Key записан и проверен");
+  }, true);
+}
+
+async function calibrationRead() {
+  if (!online || isSayo() || calLoading || calRunning) return;
+  calLoading = true;
+  try {
+    calFrame = await bridge.run({ op: "calibrateRead" });
+  } catch (e) {
+    calFrame = { adc: [], route: [], status: draft.keys.map(() => 0) };
+    notify(errorText(e), true);
+  } finally {
+    calLoading = false;
+  }
+  if (tab === "calibrate") {
+    paint();
+    controls();
+  }
+}
+function calibrationCounts() {
+  const status = calFrame?.status || [];
+  return {
+    fresh: status.filter((s) => s >= 2).length,
+    calibrated: status.filter((s) => s > 0).length,
+    total: draft.keys.length,
+  };
+}
+function updateCalibrationUI() {
+  if (tab !== "calibrate") return;
+  const c = calibrationCounts();
+  if ($("#calCounts"))
+    setText(
+      "#calCounts",
+      `Новых: ${c.fresh} / ${c.total} · откалибровано: ${c.calibrated} / ${c.total}`,
+    );
+  if ($("#calProgress")) $("#calProgress").style.width = (c.fresh * 100) / c.total + "%";
+}
+function calibrationPanel() {
+  if (!online || isSayo()) {
+    $("#panel").innerHTML = `<article>${cardHead("pulse", "Калибровка")}<p>Калибровка магнитных датчиков доступна для подключённой SparkLink-клавиатуры (Everglide и совместимые). В деморежиме она недоступна.</p></article>`;
+    return;
+  }
+  if (!calFrame && !calLoading && !calRunning) void calibrationRead();
+  const c = calibrationCounts();
+  const frame = calFrame || { adc: [], route: [], status: [] };
+  $("#panel").innerHTML = `
+    <article class="cal-card">${cardHead("pulse", "Автокалибровка магнитных свитчей")}
+      <p>Нажмите «Начать», затем несколько раз нажмите каждую клавишу до упора. Клавиатура сама измеряет силу магнита и кривую хода каждого датчика. Когда все клавиши станут «NEW», калибровка сохранится автоматически.</p>
+      <ol class="cal-steps"><li>Не нажимайте клавиши до старта — нулевое положение считается автоматически.</li><li>Нажимайте каждую клавишу до упора 2–3 раза.</li><li>Дождитесь статуса NEW на всех клавишах и сохранения.</li></ol>
+      <div class="cal-progress"><i id="calProgress" style="width:${(c.fresh * 100) / c.total}%"></i></div>
+      <p id="calCounts">${calRunning ? `Новых: ${c.fresh} / ${c.total} · откалибровано: ${c.calibrated} / ${c.total}` : `Откалибровано сейчас: ${c.calibrated} / ${c.total}`}</p>
+      <label class="cal-auto"><input type="checkbox" id="calAuto" ${calAuto ? "checked" : ""} ${calRunning ? "disabled" : ""}> Автоматически сохранить, когда все клавиши откалибруются</label>
+      <div class="dialog-buttons cal-actions">${
+        calRunning
+          ? `<button id="calFinish" class="primary">${icon("save", 16)}Сохранить калибровку</button><button id="calCancel">Отмена</button>`
+          : `<button id="calStart" class="primary">${icon("pulse", 16)}Начать автокалибровку</button>`
+      }</div>
+      <p class="tool-note">${
+        selection.size
+          ? (() => {
+              const i = [...selection][0];
+              return `Выбранная клавиша ${label(draft.keys[i].original)}: ADC <b>${frame.adc?.[i] ?? "—"}</b> · ход <b>${frame.route?.[i] != null ? mm3(frame.route[i]) + " мм" : "—"}</b>`;
+            })()
+          : "Выберите клавишу на макете, чтобы видеть её ADC и ход."
+      }</p>
+    </article>`;
+  if ($("#calAuto"))
+    $("#calAuto").onchange = (e) => {
+      calAuto = e.target.checked;
+    };
+  if ($("#calStart"))
+    $("#calStart").onclick = async () => {
+      if (changed()) return notify("Сначала сохраните или отмените правки профиля.", true);
+      if (busy || calRunning) return;
+      capture++;
+      try {
+        await bridge.run({ op: "calibrateStart" });
+        calRunning = true;
+        calPeaks = new Array(draft.keys.length).fill(0);
+        calFrame = {
+          adc: new Array(draft.keys.length).fill(0),
+          route: new Array(draft.keys.length).fill(0),
+          status: new Array(draft.keys.length).fill(0),
+        };
+        render();
+        notify("Калибровка запущена. Нажимайте каждую клавишу до упора.");
+        const token = ++capture;
+        const poll = async () => {
+          while (token === capture && calRunning) {
+            try {
+              const f = await bridge.run({ op: "calibrateRead" });
+              if (token !== capture) return;
+              const prevStatus = calFrame?.status || [];
+              f.status = (f.status || []).map((st, i) => (prevStatus[i] === 2 ? 2 : st));
+              calFrame = f;
+              if (calPeaks)
+                calPeaks = calPeaks.map((v, i) => Math.max(v, f.route?.[i] || 0));
+              paint();
+              updateCalibrationUI();
+              if (calAuto && f.status?.length && f.status.every((s) => s >= 2)) {
+                await finishCalibration(true);
+                return;
+              }
+            } catch (e) {
+              if (token === capture) {
+                notify(errorText(e), true);
+                await finishCalibration(false);
+              }
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 70));
+          }
+        };
+        void poll();
+      } catch (e) {
+        dialog("Калибровка не запущена", `<p>${escapeHtml(errorText(e))}</p>`);
+      }
+    };
+  if ($("#calFinish"))
+    $("#calFinish").onclick = () => finishCalibration(true);
+  if ($("#calCancel")) $("#calCancel").onclick = () => finishCalibration(false);
+}
+let calBusy = false;
+async function finishCalibration(save) {
+  if (calBusy || !calRunning) return;
+  calBusy = true;
+  calRunning = false;
+  capture++;
+  try {
+    const result = await bridge.run({ op: "calibrateStop", save });
+    calFrame = null;
+    calPeaks = null;
+    load(result, true, true);
+    notify(save ? "Калибровка сохранена" : "Калибровка отменена");
+  } catch (e) {
+    dialog(
+      "Калибровка не завершена",
+      `<p>${escapeHtml(errorText(e))}</p><p>Переподключите клавиатуру и повторите калибровку.</p>`,
+    );
+  } finally {
+    calBusy = false;
+    render();
+  }
+}
+
 function showDepth(values) {
-  const display = draft.board.protocol === "SayoV2" ? String : mm;
+  liveValues = values.slice();
+  const display = draft.board.protocol === "SayoV2" ? String : mm3;
   const depth = Math.max(...values);
   const index = values.indexOf(depth);
   peak = Math.max(peak, depth);
   all(".key").forEach((b, i) => {
     const t = draft.keys[i].travel;
+    b.classList.add("values");
     b.classList.toggle("pressed", values[i] > 0);
     b.classList.toggle(
       "full",
@@ -1249,9 +2113,10 @@ function showDepth(values) {
     b.lastChild.textContent = display(values[i]);
   });
   if (depth) setText("#last", label(draft.keys[index].original));
-  setText("#current", display(depth));
-  setText("#peak", display(peak));
-  $("#gauge").style.width = Math.min(100, (depth * 100) / draft.keys[index].range) + "%";
+  if ($("#current")) setText("#current", display(depth));
+  if ($("#peak")) setText("#peak", display(peak));
+  if ($("#gauge"))
+    $("#gauge").style.width = Math.min(100, (depth * 100) / draft.keys[index].range) + "%";
 }
 async function monitor() {
   const token = ++capture;
@@ -1267,7 +2132,7 @@ async function monitor() {
       const values = await bridge.run({ op: "depth" });
       if (token !== capture) return;
       showDepth(values);
-      await new Promise((resolve) => setTimeout(resolve, 24));
+      await new Promise((resolve) => setTimeout(resolve, 8));
     } catch (e) {
       if (token === capture) lost(errorText(e));
       return;
@@ -1280,8 +2145,8 @@ function testPanel() {
   const unit = raw ? "отсч." : "мм";
   $("#panel").innerHTML = `
     <article>${cardHead("keyboard", "Последняя клавиша")}<strong class="reading" id="last">—</strong></article>
-    <article>${cardHead("pulse", raw ? "Сигнал датчика" : "Текущий ход")}<strong class="reading"><span id="current">0</span> <small>${unit}</small></strong><div class="meter"><i id="gauge"></i></div></article>
-    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">0</span> <small>${unit}</small></strong></article>`;
+    <article>${cardHead("pulse", raw ? "Сигнал датчика" : "Текущий ход")}<strong class="reading"><span id="current">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong><div class="meter"><i id="gauge"></i></div></article>
+    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong></article>`;
   showDepth(draft.keys.map(() => 0));
   if (isHardware() && !busy) monitor();
 }
@@ -1308,21 +2173,29 @@ matrix.addEventListener("pointerdown", (event) => {
 });
 function controls() {
   tools();
-  ({ travel: travelPanel, map: mapPanel, light: lightPanel, test: testPanel })[tab]();
+  ({
+    travel: travelPanel,
+    custom: customPanel,
+    advanced: advancedPanel,
+    light: lightPanel,
+    test: testPanel,
+    calibrate: calibrationPanel,
+  })[tab]();
 }
 function render() {
   capture++;
   const c = draft.capabilities;
+  const spark = draft.board.protocol !== "SayoV2";
   const tabs = {
     travel: c.actuation,
-    map: c.remap,
+    custom: c.remap,
+    advanced: c.actuation && c.remap && spark,
     light: c.lighting,
     test: c.liveDepth,
+    calibrate: c.actuation && spark,
     hub: true,
   };
   if (!tabs[tab]) tab = Object.keys(tabs).find((key) => tabs[key]);
-  if (tab === "map" && selection.size !== 1)
-    selection = new Set([selection.values().next().value ?? 0]);
   document.body.dataset.tab = tab;
   all("nav [data-tab]").forEach((b) => {
     b.hidden = !tabs[b.dataset.tab];
@@ -1344,9 +2217,10 @@ all("nav [data-tab]").forEach(
   (b) =>
     (b.onclick = () => {
       if (b.hidden || tab === b.dataset.tab) return;
+      if (calRunning) return notify("Сначала завершите или отмените калибровку.", true);
       tab = b.dataset.tab;
+      if (tab === "advanced") selection.clear();
       window.scrollTo(0, 0);
-      if (tab === "map") selection = new Set([selection.values().next().value ?? 0]);
       render();
     }),
 );
@@ -1371,7 +2245,9 @@ $("#introHelp").onclick = $("#help").onclick = () =>
   <h3>Настройка</h3>
   <p>Щелчок добавляет клавишу к выбору или снимает её. Для группы проведите по клавишам с зажатой кнопкой. Щёлкните число, чтобы ввести точное значение в миллиметрах.</p>
   <p>Кнопка «Применить» записывает изменения в активный профиль. В деморежиме кнопка «Сохранить» меняет только локальную копию.</p>
-  <h3>Магнитные свитчи</h3><p>В свитч-хабе выберите модель и профиль. Проверьте пороги в редакторе и примените их. Настройки не меняют калибровку. Выбранное название хранится локально.</p>
+  <h3>Магнитные свитчи</h3><p>В свитч-хабе выберите модель — её ход станет рабочим пределом клавиш, а пороги пересчитаются. Настройки не меняют калибровку.</p>
+  <p><b>Custom Key</b> — слои Main/Fn1–Fn3 и системные раскладки WIN/MAC, а также локальный слой LINUX. <b>Advanced Key</b> — SOCD, DKS, MPT, MT, TGL, END и Rapid Snap.</p>
+  <p><b>Калибровка</b> запускает измерение силы магнитов: нажимайте каждую клавишу до упора, после статуса NEW калибровка сохранится автоматически. <b>Подсветка</b> красится индивидуально: ЛКМ по клавише, ПКМ — сброс.</p>
   <p>Для SayoDevice O3C доступны простые назначения FN0 и тест трёх датчиков. Настройки хода, подсветки и частоты пока недоступны.</p>
   <h3>Быстрые действия</h3><p>Ctrl + A — все клавиши. Ctrl + S — сохранить. Esc — закрыть окно.</p>`,
   );
@@ -1392,7 +2268,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.3.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.4.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;

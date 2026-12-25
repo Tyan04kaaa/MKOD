@@ -80,10 +80,16 @@ struct Memory {
     effects: u8,
     boot: bool,
     profile: u8,
+    profiles: Vec<String>,
+    system_mode: u8,
     sensors: BTreeMap<(u8, u8), Frame>,
     codes: BTreeMap<(u8, u8), u16>,
+    layers: BTreeMap<(u8, u8, u8), u16>,
+    advanced: BTreeMap<(u8, u8), Frame>,
+    leds: Vec<[u8; 4]>,
     palette: Frame,
     light: Frame,
+    calibrating: bool,
     sent: Vec<Frame>,
     ignore_write: bool,
     bad_echo: bool,
@@ -108,6 +114,8 @@ fn fixture(board: Board) -> (Session<Stub>, Stub) {
         effects: 20,
         boot: false,
         profile: 1,
+        profiles: (1..=4).map(|n| format!("Профиль {n}")).collect(),
+        system_mode: 0,
         sensors: board
             .layout()
             .iter()
@@ -118,8 +126,20 @@ fn fixture(board: Board) -> (Session<Stub>, Stub) {
             .iter()
             .map(|k| ((k.row, k.col), k.original))
             .collect(),
+        layers: board
+            .layout()
+            .iter()
+            .flat_map(|k| (0..4).map(move |l| ((l, k.row, k.col), k.original)))
+            .collect(),
+        advanced: board
+            .layout()
+            .iter()
+            .map(|k| ((k.row, k.col), [0; 64]))
+            .collect(),
+        leds: vec![[255, 255, 255, 0]; 126],
         palette: [0x2b; 64],
         light,
+        calibrating: false,
         sent: vec![],
         ignore_write: false,
         bad_echo: false,
@@ -151,7 +171,23 @@ impl Transport for Stub {
             [2, 3, 0, ..] => a[3] = 4,
             [2, 3, 1, ..] => a[3] = dev.profile,
             [2, 3, 2, p, ..] => dev.profile = p,
-            [2, 3, 3, _, ..] => {}
+            [2, 3, 3, p, ..] => {
+                let name = dev.profiles.get(p as usize).cloned().unwrap_or_default();
+                a[4..36].fill(0);
+                a[4..4 + name.len().min(32)]
+                    .copy_from_slice(&name.as_bytes()[..name.len().min(32)]);
+            }
+            [2, 3, 4, p, ..] => {
+                let end = q[4..36].iter().position(|b| *b == 0).map_or(36, |i| 4 + i);
+                let name = String::from_utf8_lossy(&q[4..end]).to_string();
+                if let Some(slot) = dev.profiles.get_mut(p as usize) {
+                    *slot = name;
+                }
+            }
+            [2, 4, 1, ..] => a[3] = dev.system_mode,
+            [2, 4, 2, mode, ..] => dev.system_mode = mode,
+            [2, 6, 0, ..] => dev.calibrating = true,
+            [2, 6, 1, ..] => dev.calibrating = false,
             [2, 5, 0, ..] => a[3..9].copy_from_slice(&[5, 0, 2, 3, 3, 99]),
             [2, 5, 1, ..] => a[3] = dev.rate,
             [2, 5, 2, value, ..] => dev.rate = value,
@@ -167,16 +203,19 @@ impl Transport for Stub {
                     }
                 }
             }
-            [3, 1, 0, r, ..] => {
-                for (&(row, c), &code) in &dev.codes {
-                    if r == row {
+            [3, 1, l, r, ..] => {
+                for (&(layer, row, c), &code) in &dev.layers {
+                    if layer == l && row == r {
                         put(&mut a, 4 + 2 * c as usize, code);
                     }
                 }
             }
-            [3, 3, 0, r, c, ..] => put(&mut a, 5, dev.codes[&(r, c)]),
-            [3, 4, 0, r, c, lo, hi, ..] => {
-                dev.codes.insert((r, c), u16::from_le_bytes([lo, hi]));
+            [3, 3, l, r, c, ..] => put(&mut a, 5, dev.layers[&(l, r, c)]),
+            [3, 4, l, r, c, lo, hi, ..] => {
+                dev.layers.insert((l, r, c), u16::from_le_bytes([lo, hi]));
+                if l == 0 {
+                    dev.codes.insert((r, c), u16::from_le_bytes([lo, hi]));
+                }
             }
             [4, 1, r, c, ..] => {
                 a[4..].copy_from_slice(&dev.sensors[&(r, c)][4..]);
@@ -190,12 +229,55 @@ impl Transport for Stub {
                 }
             }
             [4, 3, 1, 2, ..] => put(&mut a, 8, 1291),
-            [4, 3, 1, _, ..] => {}
+            [4, 3, t, r, ..] => {
+                if t == 2 {
+                    let (bytes, _) = a.split_at_mut(4);
+                    let _ = bytes;
+                    a[4..].fill(0);
+                    for (&(row, _), _) in dev.codes.iter() {
+                        if row == r {
+                            // status 1 for present columns
+                        }
+                    }
+                    for (i, (&(row, c), _)) in dev.codes.iter().enumerate() {
+                        if row == r {
+                            put(&mut a, 4 + 2 * c as usize, 1);
+                        }
+                        let _ = i;
+                    }
+                }
+            }
             [5, 1, 0, 0, ..] => a[4..].copy_from_slice(&dev.light[4..]),
             [5, 1, 0, 1, ..] => a[4..].copy_from_slice(&dev.palette[4..]),
             [5, 2, 0, 0, ..] => dev.light = a,
             [5, 2, 0, 1, ..] => dev.palette = a,
-            [2, 2, 2..=4, ..] => {}
+            [5, 3, 0, page, ..] => {
+                a[4..].fill(0);
+                for i in 0..15 {
+                    let idx = page as usize * 15 + i;
+                    if let Some(rec) = dev.leds.get(idx) {
+                        a[4 + i * 4..8 + i * 4].copy_from_slice(rec);
+                    }
+                }
+            }
+            [5, 4, 0, page, ..] => {
+                for i in 0..15 {
+                    let idx = page as usize * 15 + i;
+                    if let Some(slot) = dev.leds.get_mut(idx) {
+                        slot.copy_from_slice(&q[4 + i * 4..8 + i * 4]);
+                    }
+                }
+            }
+            [6, 1, r, c, _, ..] => {
+                a[4..].fill(0);
+                if let Some(rec) = dev.advanced.get(&(r, c)) {
+                    a[4..64].copy_from_slice(&rec[4..64]);
+                }
+            }
+            [6, 2, r, c, ..] => {
+                dev.advanced.insert((r, c), a);
+            }
+            [2, 2, 1..=5, ..] => {}
             _ => panic!("Unexpected request {:?}", &q[..6]),
         }
         Ok(a.to_vec())

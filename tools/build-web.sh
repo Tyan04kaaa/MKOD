@@ -6,9 +6,9 @@ mkdir -p dist
 wasm-bindgen --target web --no-typescript --out-dir dist target/wasm32-unknown-unknown/release/mkod.wasm
 cp ui/* dist/
 # Keep the JS and the Rust snapshot format together across cached Pages updates.
-revision=$(sha256sum dist/{app.js,art.js,bridge.js,icons.js,switches.js,style.css,mkod.js,mkod_bg.wasm} | sha256sum | cut -c1-12)
+revision=$(sha256sum dist/{app.js,art.js,bridge.js,icons.js,switches.js,keycodes.js,style.css,mkod.js,mkod_bg.wasm} | sha256sum | cut -c1-12)
 sed -i -E "s/(app.js|style.css)/\1?v=$revision/g" dist/index.html
-sed -i -E "s@(\./(bridge|icons|art|switches)\.js)@\1?v=$revision@g" dist/app.js
+sed -i -E "s@(\./(bridge|icons|art|switches|keycodes)\.js)@\1?v=$revision@g" dist/app.js
 sed -i "s|./mkod.js|./mkod.js?v=$revision|" dist/bridge.js
 sed -i "s|mkod_bg.wasm|mkod_bg.wasm?v=$revision|" dist/mkod.js
 touch dist/.nojekyll

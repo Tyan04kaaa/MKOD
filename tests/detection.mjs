@@ -38,14 +38,13 @@ export async function checkDiscovery(page) {
   assert.equal(await page.textContent("#model"), models[0].board.name);
   assert.equal(await page.locator(".key").count(), 66);
   await click("#currentSwitch");
-  assert.equal(await page.locator(".tile-card").count(), 80);
+  assert.equal(await page.locator(".tile-card").count(), 89);
   assert.equal(await page.locator("#maker option").count(), 19);
   await page.selectOption("#maker", "Gateron");
   await page.fill("#query", "jade");
   await page.selectOption("#length", "mid");
   await page.getByText("Magnetic Jade", { exact: true }).click();
   await page.selectOption("#scope", "selected");
-  await page.selectOption("#presetMode", "0");
   await page.fill("#presetPress", "4");
   assert.equal(await page.isDisabled("#setPreset"), true);
   await page.fill("#presetPress", "0.725");
@@ -88,7 +87,7 @@ export async function checkDiscovery(page) {
   await page.locator(".tile-card").filter({ hasText: "Magnetic Jade Silent" }).click();
   await page.selectOption("#scope", "selected");
   await click("#setPreset");
-  assert.equal(await page.inputValue("#n-act"), "1,83");
+  assert.equal(await page.inputValue("#n-act"), "1,371");
   assert.equal(
     (await page.locator("#panel .scale span").last().innerText()).trim(),
     "3,20 мм",
@@ -97,6 +96,44 @@ export async function checkDiscovery(page) {
   assert.equal(await page.inputValue("#n-act"), "0,725");
   console.log("Chooser, switch hub, thresholds on WASD and read-back passed");
 
+  // Custom layers, individual lighting, advanced keys, calibration and profile rename.
+  await click("nav [data-tab=custom]");
+  await click("#clearSel");
+  await page.locator(".key").first().click();
+  await page.locator('.layer-btn[data-layer="1"]').click();
+  await page.locator('[data-pick-code="4"]').click();
+  assert.equal(await page.locator("#panel .mapping-pair kbd").last().innerText(), "A");
+  await click("#save");
+  await click("#yes");
+  await status("online");
+  await until(() => navigator.hid.devices[0].layers[1][0] === 4);
+  await click("nav [data-tab=light]");
+  await page.locator(".key").first().click();
+  assert.equal(await page.locator(".key.custom-led").count(), 1);
+  await click("#save");
+  await click("#yes");
+  await status("online");
+  await until(() => navigator.hid.devices[0].leds.some((l) => l[3] === 255));
+  await click("nav [data-tab=advanced]");
+  await page.waitForSelector(".adv-modes");
+  await page.locator(".key").first().click();
+  await page.locator('[data-adv-mode="MPT"]').click();
+  await click("#advApply");
+  await until(() => navigator.hid.devices[0].advanced.size === 1);
+  await click("nav [data-tab=calibrate]");
+  await page.waitForSelector("#calStart");
+  await click("#calStart");
+  await until(
+    () =>
+      !navigator.hid.devices[0].calibrating &&
+      navigator.hid.devices[0].commits.includes(1),
+  );
+  await click("#profile");
+  await page.fill("#profileName", "Тест");
+  await click("#renameProfile");
+  await until(() => navigator.hid.devices[0].profiles[0] === "Тест");
+  await click("nav [data-tab=travel]");
+  console.log("Custom layers, per-key light, advanced, calibration and profile rename passed");
   await click("#rate");
   assert.equal(await page.locator("[data-hz]").count(), 6);
   await click('[data-hz="1000"]');
@@ -142,7 +179,7 @@ export async function checkDiscovery(page) {
   assert.equal(await page.locator("#keyboard.pad .key").count(), 3);
   assert.equal(await page.isVisible("#rate"), false);
   assert.equal(await page.isVisible("nav [data-tab=travel]"), false);
-  await click('[data-code="4"]');
+  await click('[data-pick-code="4"]');
   await click("#save");
   await click("#yes");
   await status("online");

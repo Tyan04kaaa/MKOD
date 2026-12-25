@@ -3,7 +3,7 @@ mod sparklink;
 
 pub(crate) const RATES: [u16; 6] = [8000, 4000, 2000, 1000, 500, 250];
 
-use crate::{Board, Capabilities, Light, Result, Travel, boards::Protocol};
+use crate::{Board, Capabilities, Led, Light, Result, Travel, boards::Protocol};
 use serde::Deserialize;
 use serde_json::Value;
 use sparklink::SparkLink;
@@ -24,6 +24,59 @@ pub struct Change {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeChange {
+    pub layer: u8,
+    pub row: u8,
+    pub col: u8,
+    pub code: u16,
+}
+
+/// One advanced-key record from family 06. Distances are micrometres, times ms.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum AdvancedSpec {
+    #[serde(rename = "NONE")]
+    None,
+    #[serde(rename = "DKS")]
+    Dks {
+        keycodes: [u16; 4],
+        travels: [u8; 4],
+        deadzones: [u16; 2],
+    },
+    #[serde(rename = "MPT")]
+    Mpt {
+        keycodes: [u16; 3],
+        depths: [u16; 3],
+    },
+    #[serde(rename = "MT")]
+    Mt { keycodes: [u16; 2], time: u16 },
+    #[serde(rename = "TGL")]
+    Tgl { keycode: u16, time: u16 },
+    #[serde(rename = "END")]
+    End { keycodes: [u16; 2], delay: u16 },
+    #[serde(rename = "SOCD")]
+    Socd {
+        #[serde(rename = "pairedRow")]
+        paired_row: u8,
+        #[serde(rename = "pairedCol")]
+        paired_col: u8,
+        keycodes: [u16; 2],
+        delay: u16,
+        mode: u8,
+    },
+    #[serde(rename = "RS")]
+    Rs {
+        #[serde(rename = "pairedRow")]
+        paired_row: u8,
+        #[serde(rename = "pairedCol")]
+        paired_col: u8,
+        keycodes: [u16; 2],
+        delay: u16,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {
     Read,
@@ -37,9 +90,32 @@ pub enum Command {
     Apply {
         profile: u8,
         keys: Vec<Change>,
+        #[serde(default)]
+        codes: Vec<CodeChange>,
+        system: Option<u8>,
         light: Option<Light>,
         palette: Option<[[u8; 3]; 8]>,
+        leds: Option<Vec<Led>>,
     },
+    RenameProfile {
+        profile: u8,
+        name: String,
+    },
+    AdvancedRead,
+    AdvancedSet {
+        row: u8,
+        col: u8,
+        record: AdvancedSpec,
+    },
+    AdvancedClear {
+        row: u8,
+        col: u8,
+    },
+    CalibrateStart,
+    CalibrateStop {
+        save: bool,
+    },
+    CalibrateRead,
 }
 
 // Drivers own their device-specific state, including the last verified read.

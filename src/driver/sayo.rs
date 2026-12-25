@@ -152,7 +152,13 @@ impl<T: Transport> Sayo<T> {
                 keys,
                 light: None,
                 palette: None,
+                codes,
+                system,
+                leds,
             } => {
+                if !codes.is_empty() || system.is_some() || leds.is_some() {
+                    return Err(UNSUPPORTED.into());
+                }
                 let old = self.state.take().ok_or(STALE)?;
                 if self.read().await? != old {
                     return Err(STALE.into());

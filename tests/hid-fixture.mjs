@@ -26,9 +26,15 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         });
       }
       this.profile = 0;
+      this.profileCount = 4;
+      this.profiles = Array.from({ length: 4 }, (_, i) => `Профиль ${i + 1}`);
+      this.systemMode = 0;
+      this.layers = Array.from({ length: 4 }, () => model.keys.map((key) => key.code));
+      this.advanced = new Map();
+      this.leds = Array.from({ length: 126 }, () => [255, 255, 255, 0]);
+      this.calibrating = false;
       this.travel = new Map();
       this.commits = [];
-      this.profileCount = 4;
       this.effects = 20;
       this.commands = [];
     }
@@ -91,7 +97,27 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           break;
         case 0x0203:
           if (x === 2) this.profile = y;
-          a[3] = x === 0 ? this.profileCount : x === 1 ? this.profile : y;
+          if (x === 1) a[3] = this.profile;
+          if (x === 0) a[3] = this.profileCount;
+          if (x === 3) {
+            a[3] = y;
+            a.fill(0, 4, 36);
+            const name = new TextEncoder().encode(this.profiles[y] || "");
+            a.set(name.slice(0, 32), 4);
+          }
+          if (x === 4) {
+            const end = packet.subarray(4, 36).indexOf(0);
+            this.profiles[y] = new TextDecoder().decode(
+              packet.subarray(4, end < 0 ? 36 : 4 + end),
+            );
+          }
+          break;
+        case 0x0204:
+          if (x === 1) a[3] = this.systemMode;
+          if (x === 2) this.systemMode = y;
+          break;
+        case 0x0206:
+          this.calibrating = x === 0;
           break;
         case 0x0205:
           if (x === 0) a.set([6, 0, 1, 2, 3, 4, 5], 3);
@@ -117,8 +143,18 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           for (const key of this.config.keys) if (key.row === x) a[3 + 2 * key.col] = 1;
           break;
         case 0x0301:
-          for (const key of this.config.keys)
-            if (key.row === y) view.setUint16(4 + key.col * 2, key.code, true);
+          for (const [i, key] of this.config.keys.entries())
+            if (key.row === y) view.setUint16(4 + key.col * 2, this.layers[x]?.[i] ?? key.code, true);
+          break;
+        case 0x0303:
+          for (const [i, key] of this.config.keys.entries())
+            if (key.row === y && key.col === packet[4])
+              view.setUint16(5, this.layers[x]?.[i] ?? key.code, true);
+          break;
+        case 0x0304:
+          for (const [i, key] of this.config.keys.entries())
+            if (key.row === y && key.col === packet[4])
+              this.layers[packet[2]][i] = packet[5] | (packet[6] << 8);
           break;
         case 0x0401:
           if (this.travel.has(x * 32 + y)) a.set(this.travel.get(x * 32 + y), 4);
@@ -138,8 +174,40 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           this.travel.set(x * 32 + y, a.slice(4));
           break;
         case 0x0403:
-          if (y === 2) view.setUint16(8, 1150, true);
+          if (x === 1 && y === 2) view.setUint16(8, 1150, true);
+          if (x === 2) {
+            for (const [i, key] of this.config.keys.entries())
+              if (key.row === y)
+                view.setUint16(4 + key.col * 2, this.calibrating ? 2 : 1, true);
+          }
+          if (x === 0) {
+            for (const [i, key] of this.config.keys.entries())
+              if (key.row === y) view.setUint16(4 + key.col * 2, 2400 + key.col, true);
+          }
           break;
+        case 0x0503:
+          for (let i = 0; i < 15; i++) {
+            const rec = this.leds[y * 15 + i];
+            if (rec) a.set(rec, 4 + i * 4);
+          }
+          break;
+        case 0x0504:
+          for (let i = 0; i < 15; i++) {
+            const idx = y * 15 + i;
+            if (idx < this.leds.length) this.leds[idx] = Array.from(packet.slice(4 + i * 4, 8 + i * 4));
+          }
+          break;
+        case 0x0601: {
+          const rec = this.advanced.get(x * 32 + y);
+          if (rec) a.set(rec, 4);
+          else a.fill(0, 4, 64);
+          break;
+        }
+        case 0x0602: {
+          const rec = packet.slice(4);
+          this.advanced.set(x * 32 + y, rec);
+          break;
+        }
         case 0x0501:
           if (y === 0) a.set([3, 0, 35, 25, 0, 3], 4);
           break;
