@@ -25,6 +25,7 @@ jobs:
             README.md
             PROTOCOL.md
             docs/mkod.png
+            docs/references.md
             linux/
   web:
     runs-on: ubuntu-24.04
@@ -36,6 +37,12 @@ jobs:
       - run: tools/setup-wasm.sh
       - run: tools/build-web.sh
       - run: node tests/web.mjs
+      - run: node tests/models.mjs
+      - run: node tools/export-models.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MKOD-3D
+          path: build/MKOD-3D/
       - uses: actions/upload-artifact@v7
         with:
           name: MKOD-web

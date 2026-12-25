@@ -37,12 +37,23 @@ try {
   await page.selectOption("#maker", "Gateron");
   await page.fill("#query", "Magnetic Jade");
   await page.locator(".tile-card").filter({ hasText: "Magnetic Jade" }).first().click();
+  const model = page.locator(".studio-view .studio");
+  assert.match(await model.locator("canvas").getAttribute("data-render"), /^(webgl2|software)$/);
+  await page.click("#explode");
+  assert.equal(await model.evaluate((el) => el.view.split), 1);
+  await page.click("#topView");
+  assert.equal(await model.evaluate((el) => el.view.pitch), Math.PI / 2);
+  await model.press("ArrowLeft");
+  assert.notEqual(await model.evaluate((el) => el.view.yaw), 0);
+  await page.click("#resetView");
+  assert.equal(await model.evaluate((el) => el.view.split), 0);
+  const download = page.waitForEvent("download");
+  await page.click("#downloadModel");
+  assert.equal((await download).suggestedFilename(), "Gateron-Magnetic-Jade.glb");
+  assert.equal(await (await download).failure(), null);
   await page.click("#setPreset");
   assert.equal(await page.inputValue("#n-act"), "1,50");
-  assert.equal(
-    (await page.locator("#panel .scale span").last().innerText()).trim(),
-    "3,50 мм",
-  );
+  assert.equal((await page.locator("#panel .scale span").last().innerText()).trim(), "3,50 мм");
   await page.click("#undo");
   await page.locator("#device").click();
   await page.locator('[data-demo="1"]').click();

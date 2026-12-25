@@ -51,10 +51,7 @@ export async function checkDiscovery(page) {
   await click("#setPreset");
   assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
   assert.equal(await page.inputValue("#n-act"), "0,725");
-  assert.equal(
-    (await page.locator("#panel .scale span").last().innerText()).trim(),
-    "3,50 мм",
-  );
+  assert.equal((await page.locator("#panel .scale span").last().innerText()).trim(), "3,50 мм");
   assert.equal(await page.locator(".key.edited").count(), 4);
   assert.equal(await page.evaluate(() => navigator.hid.devices[0].travel.size), 0);
   await click("#save");
@@ -75,10 +72,7 @@ export async function checkDiscovery(page) {
   await status("online");
   assert.match(await page.innerText("#currentSwitch"), /Magnetic Jade/);
   assert.equal(await page.inputValue("#n-act"), "0,725");
-  assert.equal(
-    (await page.locator("#panel .scale span").last().innerText()).trim(),
-    "3,50 мм",
-  );
+  assert.equal((await page.locator("#panel .scale span").last().innerText()).trim(), "3,50 мм");
   // Choosing a shorter switch must change the visible travel limit as well.
   await click("#currentSwitch");
   await page.selectOption("#maker", "Gateron");
@@ -88,10 +82,7 @@ export async function checkDiscovery(page) {
   await page.selectOption("#scope", "selected");
   await click("#setPreset");
   assert.equal(await page.inputValue("#n-act"), "1,371");
-  assert.equal(
-    (await page.locator("#panel .scale span").last().innerText()).trim(),
-    "3,20 мм",
-  );
+  assert.equal((await page.locator("#panel .scale span").last().innerText()).trim(), "3,20 мм");
   await click("#undo");
   assert.equal(await page.inputValue("#n-act"), "0,725");
   console.log("Chooser, switch hub, thresholds on WASD and read-back passed");
@@ -122,11 +113,21 @@ export async function checkDiscovery(page) {
   await until(() => navigator.hid.devices[0].advanced.size === 1);
   await click("nav [data-tab=calibrate]");
   await page.waitForSelector("#calStart");
+  await page.evaluate(() => {
+    navigator.hid.devices[0].pauseCalibration = true;
+  });
   await click("#calStart");
+  await page.waitForSelector("#calCancel");
+  assert.equal(await page.isDisabled("#profile"), true);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+    navigator.hid.devices[0].pauseCalibration = false;
+  });
   await until(
-    () =>
-      !navigator.hid.devices[0].calibrating &&
-      navigator.hid.devices[0].commits.includes(1),
+    () => !navigator.hid.devices[0].calibrating && navigator.hid.devices[0].commits.includes(1),
   );
   await click("#profile");
   await page.fill("#profileName", "Тест");
@@ -169,7 +170,10 @@ export async function checkDiscovery(page) {
   await click("#yes");
   await page.waitForSelector("#entry");
   assert.equal(await page.isVisible("#editor"), false);
-  assert.equal(await page.locator("#hero svg").getAttribute("data-shape"), "0");
+  assert.equal(
+    await page.locator("#hero mkod-model").getAttribute("data-model"),
+    "Gateron / Magnetic Jade Silent",
+  );
   console.log("Rate verification, re-enumeration, mismatch and unplug handling passed");
   await page.evaluate(() => {
     navigator.hid.grant = { model: 2 };

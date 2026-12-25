@@ -234,7 +234,7 @@ impl Transport for Stub {
                     let (bytes, _) = a.split_at_mut(4);
                     let _ = bytes;
                     a[4..].fill(0);
-                    for (&(row, _), _) in dev.codes.iter() {
+                    for &(row, _) in dev.codes.keys() {
                         if row == r {
                             // status 1 for present columns
                         }

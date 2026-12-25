@@ -276,10 +276,7 @@ impl<T: Transport> SparkLink<T> {
 
     pub async fn execute(&mut self, cmd: Command) -> Result<Value> {
         if self.calibrating
-            && !matches!(
-                &cmd,
-                Command::CalibrateRead | Command::CalibrateStop { .. } | Command::Read
-            )
+            && !matches!(&cmd, Command::CalibrateRead | Command::CalibrateStop { .. })
         {
             return Err("Сначала завершите или отмените калибровку.".into());
         }
@@ -355,9 +352,11 @@ impl<T: Transport> SparkLink<T> {
                     return Err(INVALID.into());
                 }
                 let bytes = name.as_bytes();
-                if bytes.is_empty() || bytes.len() > 32 || bytes.contains(&0) {
+                if name.trim().is_empty() || bytes.len() > 32 || name.chars().any(char::is_control)
+                {
                     return Err("Имя профиля должно быть от 1 до 32 байт.".into());
                 }
+                self.check_snapshot().await?;
                 let mut request = vec![2, 3, 4, profile];
                 request.extend_from_slice(bytes);
                 self.send(&request, 2).await?;
@@ -394,8 +393,7 @@ impl<T: Transport> SparkLink<T> {
                         .ok_or(INVALID)
                 };
                 let first = index(row, col)?;
-                let mut writes: Vec<(Frame, usize)> = Vec::new();
-                let mut involved = vec![(row, col)];
+                let limit = cached.view.keys[first].range;
                 let mut frames = Vec::new();
                 match record {
                     AdvancedSpec::None => frames.push(adv_clear(row, col)),
@@ -403,20 +401,38 @@ impl<T: Transport> SparkLink<T> {
                         keycodes,
                         travels,
                         deadzones,
-                    } => frames.push(adv_dks(row, col, keycodes, travels, deadzones)?),
+                    } => {
+                        if deadzones[1] > limit {
+                            return Err(INVALID.into());
+                        }
+                        frames.push(adv_dks(row, col, keycodes, travels, deadzones)?);
+                    }
                     AdvancedSpec::Mpt { keycodes, depths } => {
-                        if !(depths[0] > 0 && depths[0] < depths[1] && depths[1] < depths[2]) {
+                        if !(depths[0] > 0
+                            && depths[0] < depths[1]
+                            && depths[1] < depths[2]
+                            && depths[2] <= limit)
+                        {
                             return Err(INVALID.into());
                         }
                         frames.push(adv_mpt(row, col, keycodes, depths));
                     }
                     AdvancedSpec::Mt { keycodes, time } => {
+                        if time == 0 {
+                            return Err(INVALID.into());
+                        }
                         frames.push(adv_simple(row, col, 3, &keycodes, time));
                     }
                     AdvancedSpec::Tgl { keycode, time } => {
+                        if time == 0 {
+                            return Err(INVALID.into());
+                        }
                         frames.push(adv_simple(row, col, 4, &[keycode], time));
                     }
                     AdvancedSpec::End { keycodes, delay } => {
+                        if delay == 0 {
+                            return Err(INVALID.into());
+                        }
                         frames.push(adv_simple(row, col, 5, &keycodes, delay));
                     }
                     AdvancedSpec::Socd {
@@ -426,10 +442,10 @@ impl<T: Transport> SparkLink<T> {
                         delay,
                         mode,
                     } => {
-                        if mode > 3 || (paired_row == row && paired_col == col) {
+                        if mode > 3 || delay > 50 || (paired_row == row && paired_col == col) {
                             return Err(INVALID.into());
                         }
-                        let second = index(paired_row, paired_col)?;
+                        index(paired_row, paired_col)?;
                         let modes = [[0u8, 0u8], [1, 2], [2, 1], [3, 3]];
                         let [ma, mb] = modes[usize::from(mode)];
                         let mut a = vec![6, 2, row, col, 6, paired_row, paired_col];
@@ -444,8 +460,6 @@ impl<T: Transport> SparkLink<T> {
                         b.push(mb);
                         frames.push((frame_of(&a), 14));
                         frames.push((frame_of(&b), 14));
-                        involved.push((paired_row, paired_col));
-                        let _ = second;
                     }
                     AdvancedSpec::Rs {
                         paired_row,
@@ -453,7 +467,7 @@ impl<T: Transport> SparkLink<T> {
                         keycodes,
                         delay,
                     } => {
-                        if paired_row == row && paired_col == col {
+                        if delay > 50 || (paired_row == row && paired_col == col) {
                             return Err(INVALID.into());
                         }
                         index(paired_row, paired_col)?;
@@ -467,34 +481,17 @@ impl<T: Transport> SparkLink<T> {
                         b.extend_from_slice(&delay.to_le_bytes());
                         frames.push((frame_of(&a), 13));
                         frames.push((frame_of(&b), 13));
-                        involved.push((paired_row, paired_col));
                     }
                 }
-                for f in frames {
-                    writes.push(f);
-                }
-                let before: Vec<Frame> = involved
-                    .iter()
-                    .map(|&(r, c)| cached.sensors[index(r, c).expect("layout stable")])
-                    .collect();
-                let _ = first;
-                self.write_advanced(writes, involved, before).await?;
+                self.write_advanced(frames, &cached).await?;
             }
             Command::AdvancedClear { row, col } => {
                 let cached = self.state.take().ok_or(STALE)?;
-                let layout = self.board.layout();
-                let i = layout
-                    .iter()
-                    .position(|p| p.row == row && p.col == col)
-                    .ok_or(INVALID)?;
-                let before = vec![cached.sensors[i]];
-                self.write_advanced(vec![adv_clear(row, col)], vec![(row, col)], before)
+                self.write_advanced(vec![adv_clear(row, col)], &cached)
                     .await?;
             }
             Command::CalibrateStart => {
-                if self.state.is_none() {
-                    return Err(STALE.into());
-                }
+                self.check_snapshot().await?;
                 self.send(&[2, 6, 0], 2).await?;
                 self.calibrating = true;
                 return Ok(json!({"started": true}));
@@ -526,14 +523,15 @@ impl<T: Transport> SparkLink<T> {
                 return Ok(json!({"adc": adc, "route": route, "status": status}));
             }
             Command::CalibrateStop { save } => {
-                if self.calibrating {
-                    self.send(&[2, 6, 1], 2).await?;
-                    self.calibrating = false;
+                if !self.calibrating {
+                    return Err(STALE.into());
                 }
+                self.send(&[2, 6, 1], 2).await?;
+                self.calibrating = false;
+                self.state = None;
                 if save {
                     self.send(&[2, 2, 1], 2).await?;
                 }
-                self.state = None;
             }
         }
         let state = self.read().await?;
@@ -542,13 +540,58 @@ impl<T: Transport> SparkLink<T> {
         Ok(result)
     }
 
+    async fn check_snapshot(&mut self) -> Result<()> {
+        let fresh = self.read().await?;
+        if self.state.as_ref() != Some(&fresh) {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+
     async fn write_advanced(
         &mut self,
-        writes: Vec<(Frame, usize)>,
-        involved: Vec<(u8, u8)>,
-        before: Vec<Frame>,
+        mut writes: Vec<(Frame, usize)>,
+        cached: &State,
     ) -> Result<()> {
+        if self.read().await? != *cached {
+            return Err(STALE.into());
+        }
+        let profile = cached.view.profile;
+        let sensor = |r, c| {
+            let i = cached
+                .view
+                .keys
+                .iter()
+                .position(|k| k.pos.row == r && k.pos.col == c)
+                .ok_or(INVALID)?;
+            Ok::<Frame, String>(cached.sensors[i])
+        };
+        // Clear the other half of an old pair only when both sides point
+        // to each other. A stale or one-sided link must not erase a new binding.
+        let mut orphaned = Vec::new();
+        for (frame, _) in &writes {
+            let (r, c) = (frame[2], frame[3]);
+            sensor(r, c)?;
+            let old = self.get(&[6, 1, r, c]).await?;
+            if !matches!(old[4], 6 | 7) {
+                continue;
+            }
+            let (x, y) = (old[5], old[6]);
+            if writes.iter().any(|(f, _)| f[2..4] == [x, y]) {
+                continue;
+            }
+            sensor(x, y)?;
+            let other = self.get(&[6, 1, x, y]).await?;
+            if other[4] == old[4] && other[5..7] == [r, c] {
+                orphaned.push(adv_clear(x, y));
+            }
+        }
+        orphaned.append(&mut writes);
+        let writes = orphaned;
         for (frame, end) in &writes {
+            if self.active().await? != profile {
+                return Err(STALE.into());
+            }
             self.send(&frame[..*end], 2).await?;
         }
         for (frame, end) in &writes {
@@ -560,13 +603,17 @@ impl<T: Transport> SparkLink<T> {
             }
         }
         let mut restored = false;
-        for (i, &(r, c)) in involved.iter().enumerate() {
+        for (frame, _) in &writes {
+            let (r, c) = (frame[2], frame[3]);
             let after = self.get(&[4, 1, r, c]).await?;
-            let original = before[i];
+            let original = sensor(r, c)?;
             if after[19..27] != original[19..27] {
                 return Err("Advanced-назначение изменило калибровку клавиши.".into());
             }
             if after[4..19] != original[4..19] {
+                if self.active().await? != profile {
+                    return Err(STALE.into());
+                }
                 let mut write = original;
                 write[0] = 4;
                 write[1] = 2;
@@ -581,9 +628,21 @@ impl<T: Transport> SparkLink<T> {
                 restored = true;
             }
         }
+        if self.active().await? != profile {
+            return Err(STALE.into());
+        }
         self.send(&[2, 2, 5], 2).await?;
         if restored {
             self.send(&[2, 2, 2], 2).await?;
+        }
+        if self.active().await? != profile {
+            return Err(STALE.into());
+        }
+        for (f, end) in writes {
+            let check = self.get(&[6, 1, f[2], f[3]]).await?;
+            if check[4..end] != f[4..end] {
+                return Err(VERIFY.into());
+            }
         }
         Ok(())
     }
@@ -673,7 +732,7 @@ fn adv_simple(row: u8, col: u8, mode: u8, keycodes: &[u16], time: u16) -> (Frame
         b.extend_from_slice(&k.to_le_bytes());
     }
     b.extend_from_slice(&time.to_le_bytes());
-    (frame_of(&b), 9)
+    (frame_of(&b), b.len())
 }
 
 fn advanced_json(f: &Frame) -> Value {
@@ -771,6 +830,7 @@ fn plan(
     let view = &state.view;
     let mut edits = Vec::new();
     let mut used = vec![false; view.keys.len()];
+    let mut used_codes = std::collections::BTreeSet::new();
     for change in keys {
         let (idx, key) = view
             .keys
@@ -786,6 +846,7 @@ fn plan(
             edits.push(sensor_edit(state, idx, change.travel)?);
         }
         if change.code != key.code {
+            used_codes.insert((0, idx));
             if !matches!(change.code, 4..=82 | 224..=231)
                 || key.pos.original == 0xf101
                 || key.code == 0xf101
@@ -801,7 +862,6 @@ fn plan(
             });
         }
     }
-    let mut used_codes = std::collections::BTreeSet::new();
     for change in codes {
         if change.layer >= 4 {
             return Err(INVALID.into());

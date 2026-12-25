@@ -73,7 +73,10 @@ for (const config of catalog.slice(0, 2)) {
     p2 = result.keys[1];
   let adv = await bridge.run({ op: "advancedRead" });
   assert.equal(adv.length, result.keys.length);
-  assert.equal(adv.every((r) => r.type === "NONE"), true);
+  assert.equal(
+    adv.every((r) => r.type === "NONE"),
+    true,
+  );
   await bridge.run({
     op: "advancedSet",
     row: p1.row,
@@ -100,12 +103,36 @@ for (const config of catalog.slice(0, 2)) {
   adv = await bridge.run({ op: "advancedRead" });
   const socd = adv.filter((r) => r.type === "SOCD");
   assert.equal(socd.length, 2);
-  assert.equal(socd.some((r) => r.socdMode === 1), true);
-  assert.equal(socd.some((r) => r.socdMode === 2), true);
+  assert.equal(
+    socd.some((r) => r.socdMode === 1),
+    true,
+  );
+  assert.equal(
+    socd.some((r) => r.socdMode === 2),
+    true,
+  );
   await bridge.run({ op: "advancedClear", row: p1.row, col: p1.col });
-  await bridge.run({ op: "advancedClear", row: p2.row, col: p2.col });
   adv = await bridge.run({ op: "advancedRead" });
-  assert.equal(adv.every((r) => r.type === "NONE"), true);
+  assert.equal(
+    adv.every((r) => r.type === "NONE"),
+    true,
+  );
+  // Replacing half of an RS assignment must unlink its old partner.
+  const assign = (record) => bridge.run({ op: "advancedSet", row: p1.row, col: p1.col, record });
+  await assign({ type: "RS", pairedRow: p2.row, pairedCol: p2.col, keycodes: [4, 26], delay: 10 });
+  for (const [type, key] of [
+    ["MT", "time"],
+    ["END", "delay"],
+  ]) {
+    const record = { type, keycodes: [4, 26], [key]: 321 };
+    await assign(record);
+    const active = (await bridge.run({ op: "advancedRead" })).filter((r) => r.type !== "NONE");
+    assert.equal(active.length, 1);
+    assert.equal(active[0].type, type);
+    assert.deepEqual(active[0].keycodes, record.keycodes);
+    assert.equal(active[0][key], 321);
+  }
+  await bridge.run({ op: "advancedClear", row: p1.row, col: p1.col });
   const layerState = await bridge.run({
     op: "apply",
     profile: 0,
@@ -141,11 +168,17 @@ for (const config of catalog.slice(0, 2)) {
   assert.equal(sys.system_mode, 1);
   const renamed = await bridge.run({ op: "renameProfile", profile: 0, name: "Игровой" });
   assert.equal(renamed.profiles[0], "Игровой");
+  await assert.rejects(bridge.run({ op: "calibrateStop", save: true }));
   const initialCal = await bridge.run({ op: "calibrateRead" });
   assert.equal(initialCal.status.length, result.keys.length);
   await bridge.run({ op: "calibrateStart" });
+  await assert.rejects(bridge.run({ op: "calibrateStart" }));
+  await assert.rejects(bridge.run({ op: "switch", profile: 1 }));
   const frame = await bridge.run({ op: "calibrateRead" });
-  assert.equal(frame.status.every((s) => s === 2), true);
+  assert.equal(
+    frame.status.every((s) => s === 2),
+    true,
+  );
   await bridge.run({ op: "calibrateStop", save: true });
   assert.equal(device.calibrating, false);
   assert.equal(device.commits.includes(1), true);

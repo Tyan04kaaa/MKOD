@@ -178,7 +178,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           if (x === 2) {
             for (const [i, key] of this.config.keys.entries())
               if (key.row === y)
-                view.setUint16(4 + key.col * 2, this.calibrating ? 2 : 1, true);
+                view.setUint16(4 + key.col * 2, this.calibrating && !this.pauseCalibration ? 2 : 1, true);
           }
           if (x === 0) {
             for (const [i, key] of this.config.keys.entries())
