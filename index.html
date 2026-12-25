@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#111214" />
+    <title>MKOD — Настройка клавиатуры</title>
+    <link rel="icon" href="./mkod.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="head">
+        <div class="brand" aria-label="MKOD"><img src="./mkod.svg" alt="" /><span>MKOD</span></div>
+        <i class="divider"></i>
+        <button id="device" class="plain" title="Выбрать клавиатуру" aria-haspopup="dialog">
+          <span data-icon="keyboard"></span><span id="model">Клавиатура</span
+          ><span data-icon="chevron"></span>
+        </button>
+        <div class="spacer"></div>
+        <div id="status" role="status"><i></i><span>Загрузка</span></div>
+        <button id="connect" class="primary"><span data-icon="plug"></span>Подключить</button>
+        <i class="divider end"></i>
+        <button class="plain square" id="help" title="Справка" aria-label="Справка">
+          <span data-icon="help"></span>
+        </button>
+      </div>
+    </header>
+
+    <main hidden>
+      <div class="tabs">
+        <nav aria-label="Настройки">
+          <button data-tab="travel" aria-current="page">
+            <span data-icon="sliders"></span>Срабатывание
+          </button>
+          <button data-tab="map"><span data-icon="keys"></span>Назначения</button>
+          <button data-tab="light"><span data-icon="sun"></span>Подсветка</button>
+          <button data-tab="test"><span data-icon="pulse"></span>Тест клавиш</button>
+        </nav>
+        <div class="spacer"></div>
+        <button id="profile" aria-haspopup="dialog">
+          <span data-icon="layers"></span><span></span><span data-icon="chevron"></span>
+        </button>
+      </div>
+      <section class="stage" aria-label="Клавиатура">
+        <div id="keyboard"><div id="matrix" role="group" aria-label="Выбор клавиш"></div></div>
+      </section>
+      <div class="toolbar" id="toolbar"></div>
+      <section id="panel" aria-label="Параметры"></section>
+      <footer>
+        <button id="details" class="plain" title="Информация об устройстве"></button>
+        <div class="spacer"></div>
+        <span id="changes"></span>
+        <button id="undo" class="plain"><span data-icon="undo"></span>Отменить</button>
+        <button id="save" class="primary"></button>
+      </footer>
+    </main>
+    <p id="loading">Загрузка MKOD…</p>
+    <dialog id="modal" aria-labelledby="modal-title">
+      <div>
+        <h2 id="modal-title"></h2>
+        <button id="close" aria-label="Закрыть" class="plain square" data-icon="close"></button>
+      </div>
+      <section id="content"></section>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+    <noscript>Для работы MKOD нужен JavaScript.</noscript>
+  </body>
+</html>
