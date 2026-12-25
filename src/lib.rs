@@ -1,0 +1,129 @@
+//! MKOD — hardware-independent editor state and USB protocols.
+//! The native executable and WebAssembly library use the same state machine.
+mod boards;
+mod driver;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+pub use boards::{Board, MODELS, model};
+pub use driver::{Command, Session, Transport};
+
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// A stable physical position, independent of the current key assignment.
+/// Coordinates and widths are in quarter-key units.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Position {
+    pub row: u8,
+    pub col: u8,
+    pub x: u8,
+    pub y: u8,
+    pub width: u8,
+    pub original: u16,
+}
+
+/// Distances use integer micrometres all the way to the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Travel {
+    pub mode: u8,
+    pub press: u16,
+    pub release: u16,
+    pub first: u16,
+    pub down: u16,
+    pub up: u16,
+    pub top: u16,
+    pub bottom: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Key {
+    #[serde(flatten)]
+    pub pos: Position,
+    pub code: u16,
+    pub travel: Travel,
+    pub range: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    pub power: u8,
+    pub effect: u8,
+    pub brightness: u8,
+    pub speed: u8,
+    pub direction: u8,
+    pub slot: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub board: Board,
+    pub firmware: String,
+    pub protocol: String,
+    pub profile: u8,
+    pub profiles: Vec<String>,
+    pub hz: u16,
+    pub step: u16,
+    pub keys: Vec<Key>,
+    pub light: Light,
+    pub effects: u8,
+    pub palette: [[u8; 3]; 8],
+}
+
+/// A virtual device for exploring the editor without touching any HID endpoint.
+pub fn preview(board: Board) -> Snapshot {
+    let keys = board
+        .layout()
+        .into_iter()
+        .map(|pos| {
+            let wasd = matches!(pos.original, 4 | 7 | 22 | 26);
+            Key {
+                pos,
+                code: pos.original,
+                range: 3500,
+                travel: Travel {
+                    mode: u8::from(wasd),
+                    press: 1500,
+                    release: 1500,
+                    first: 1500,
+                    down: 200,
+                    up: 200,
+                    top: 100,
+                    bottom: 150,
+                },
+            }
+        })
+        .collect();
+    Snapshot {
+        board,
+        firmware: String::new(),
+        protocol: String::new(),
+        hz: 8000,
+        step: 1,
+        profile: 0,
+        profiles: (1..=4).map(|n| format!("Профиль {n}")).collect(),
+        keys,
+        effects: 20,
+        light: Light {
+            power: 3,
+            effect: 0,
+            brightness: 60,
+            speed: 40,
+            direction: 0,
+            slot: 1,
+        },
+        palette: [
+            [0, 0, 0],
+            [255, 102, 57],
+            [255, 190, 57],
+            [156, 235, 85],
+            [49, 217, 196],
+            [69, 158, 252],
+            [166, 109, 238],
+            [240, 99, 154],
+        ],
+    }
+}

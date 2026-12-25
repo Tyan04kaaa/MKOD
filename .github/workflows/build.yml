@@ -1,0 +1,42 @@
+name: MKOD builds
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-musl, binary: mkod}
+          - {os: windows-latest, platform: windows, target: x86_64-pc-windows-msvc, binary: mkod.exe}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked
+      - run: rustup target add --toolchain stable ${{ matrix.target }}
+      - run: cargo +stable build --locked --release --bin mkod --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MKOD-${{ matrix.platform }}-x64
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.binary }}
+            ui/OFL.txt
+            README.md
+            PROTOCOL.md
+            docs/mkod.png
+            linux/70-mkod.rules
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: tools/setup-wasm.sh
+      - run: tools/build-web.sh
+      - run: node tests/web.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MKOD-web
+          path: dist/

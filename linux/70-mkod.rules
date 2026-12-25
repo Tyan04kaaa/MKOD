@@ -1,0 +1,2 @@
+# Optional access for the current desktop session. USB configuration interface only.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="1ca6", ATTRS{idProduct}=="3007|3009", IMPORT{builtin}="usb_id", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"

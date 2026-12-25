@@ -1,0 +1,352 @@
+//! No HID dependencies or keyboard required. The test device stores raw frames,
+//! so these tests exercise the public UI commands and the full wire codec.
+use mkod::{Board, Command, MODELS, Result, Session, Transport, model};
+use serde_json::{Value, json};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+#[test]
+fn physical_layouts() {
+    for (board, expected) in MODELS.into_iter().zip([66, 81]) {
+        let keys = board.layout();
+        assert_eq!(keys.len(), expected);
+        for (i, a) in keys.iter().enumerate() {
+            assert!(a.row < 6 && a.col < 21);
+            for b in &keys[i + 1..] {
+                assert_ne!((a.row, a.col), (b.row, b.col));
+                assert!(
+                    a.x + a.width <= b.x
+                        || b.x + b.width <= a.x
+                        || a.y + 4 <= b.y
+                        || b.y + 4 <= a.y,
+                    "{a:?} and {b:?} overlap"
+                );
+            }
+        }
+        let spaces: Vec<_> = keys
+            .iter()
+            .filter(|k| k.original == 44)
+            .map(|k| k.col)
+            .collect();
+        assert_eq!(
+            spaces,
+            if expected == 66 {
+                vec![4, 6, 8]
+            } else {
+                vec![6]
+            }
+        );
+    }
+}
+
+#[test]
+fn filter_by_revision_and_collection() {
+    assert_eq!(model(0x1ca6, 0x3007, 0xffb0, 1), Some(MODELS[1]));
+    assert_eq!(model(0x1ca6, 0x3009, 0xffb0, 1), Some(MODELS[0]));
+    for (vid, pid, page, usage) in [
+        (0x1ca6, 0x3002, 0xffb0, 1),
+        (0x1ca6, 0x3009, 1, 6),
+        (0x1ca6, 0x3007, 0xff80, 1),
+        (0x1ca6, 0x3009, 0xffb0, 2),
+        (0x3142, 0x3009, 0xffb0, 1),
+    ] {
+        assert!(model(vid, pid, page, usage).is_none());
+    }
+}
+
+type Frame = [u8; 64];
+struct Memory {
+    board: u32,
+    boot: bool,
+    profile: u8,
+    sensors: BTreeMap<(u8, u8), Frame>,
+    codes: BTreeMap<(u8, u8), u16>,
+    palette: Frame,
+    light: Frame,
+    sent: Vec<Frame>,
+    ignore_write: bool,
+    bad_echo: bool,
+}
+
+#[derive(Clone)]
+struct Stub(Rc<RefCell<Memory>>);
+
+fn fixture(board: Board) -> (Session<Stub>, Stub) {
+    // SU66 Max observed bytes for a normal key. Dummy data for the SU75,
+    // with the correct row/column map but the same sensor parameters.
+    let mut sensor = [0; 64];
+    sensor[4..27].copy_from_slice(&[
+        0, 164, 6, 164, 6, 244, 1, 44, 1, 44, 1, 0, 0, 0, 0, 0, 1, 176, 48, 62, 13, 132, 78,
+    ]);
+    let mut light = [0; 64];
+    light[4..10].copy_from_slice(&[3, 0, 80, 60, 0, 6]);
+    let live = Stub(Rc::new(RefCell::new(Memory {
+        board: board.board_id,
+        boot: false,
+        profile: 1,
+        sensors: board
+            .layout()
+            .iter()
+            .map(|k| ((k.row, k.col), sensor))
+            .collect(),
+        codes: board
+            .layout()
+            .iter()
+            .map(|k| ((k.row, k.col), k.original))
+            .collect(),
+        palette: [0x2b; 64],
+        light,
+        sent: vec![],
+        ignore_write: false,
+        bad_echo: false,
+    })));
+    (Session::new(board, live.clone()), live)
+}
+
+fn put(f: &mut Frame, offset: usize, value: u16) {
+    f[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+impl Transport for Stub {
+    async fn exchange(&mut self, id: u8, data: &[u8]) -> Result<Vec<u8>> {
+        assert_eq!(id, 0);
+        let q: Frame = data.try_into().unwrap();
+        let mut dev = self.0.borrow_mut();
+        dev.sent.push(q);
+        let mut a = q;
+        match q[..] {
+            [1, 2, ..] => {
+                a[2] = 1;
+                a[4..8].copy_from_slice(&dev.board.to_be_bytes());
+                a[16] = if dev.boot { 255 } else { 0 };
+            }
+            [1, 1, ..] => {
+                a[2] = 1;
+                a[3] = 3;
+            }
+            [2, 3, 0, ..] => a[3] = 4,
+            [2, 3, 1, ..] => a[3] = dev.profile,
+            [2, 3, 2, p, ..] => dev.profile = p,
+            [2, 3, 3, _, ..] => {}
+            [2, 5, 1, ..] => a[3] = 0,
+            [2, 12, 0, ..] => a[3] = 1,
+            [2, 8, 0, ..] => {
+                a[3] = 1;
+                a[5] = 20;
+            }
+            [3, 5, r, ..] => {
+                for &(row, c) in dev.codes.keys() {
+                    if r == row {
+                        a[3 + 2 * c as usize] = 1;
+                    }
+                }
+            }
+            [3, 1, 0, r, ..] => {
+                for (&(row, c), &code) in &dev.codes {
+                    if r == row {
+                        put(&mut a, 4 + 2 * c as usize, code);
+                    }
+                }
+            }
+            [3, 3, 0, r, c, ..] => put(&mut a, 5, dev.codes[&(r, c)]),
+            [3, 4, 0, r, c, lo, hi, ..] => {
+                dev.codes.insert((r, c), u16::from_le_bytes([lo, hi]));
+            }
+            [4, 1, r, c, ..] => {
+                a[4..].copy_from_slice(&dev.sensors[&(r, c)][4..]);
+                if dev.bad_echo {
+                    a[3] += 1;
+                }
+            }
+            [4, 2, r, c, ..] => {
+                if !dev.ignore_write {
+                    dev.sensors.insert((r, c), a);
+                }
+            }
+            [4, 3, 1, 2, ..] => put(&mut a, 8, 1291),
+            [4, 3, 1, _, ..] => {}
+            [5, 1, 0, 0, ..] => a[4..].copy_from_slice(&dev.light[4..]),
+            [5, 1, 0, 1, ..] => a[4..].copy_from_slice(&dev.palette[4..]),
+            [5, 2, 0, 0, ..] => dev.light = a,
+            [5, 2, 0, 1, ..] => dev.palette = a,
+            [2, 2, 2..=4, ..] => {}
+            _ => panic!("Unexpected request {:?}", &q[..6]),
+        }
+        Ok(a.to_vec())
+    }
+}
+fn run(session: &mut Session<Stub>, msg: Value) -> Result<Value> {
+    pollster::block_on(session.run(serde_json::from_value(msg).unwrap()))
+}
+fn change() -> Value {
+    json!({"row":2,"col":2,"code":26,"travel":{
+        "mode":1,"press":1700,"release":1700,"first":875,
+        "down":123,"up":62,"top":100,"bottom":120
+    }})
+}
+fn apply(keys: Value) -> Value {
+    json!({"op":"apply","keys":keys,"profile":1})
+}
+fn writes(dev: &Stub) -> Vec<Frame> {
+    dev.0
+        .borrow()
+        .sent
+        .iter()
+        .filter(|r| {
+            matches!(
+                r[..],
+                [4, 2, ..] | [2, 2, ..] | [2, 3, 2, ..] | [5, 2, ..] | [3, 4, ..]
+            )
+        })
+        .copied()
+        .collect()
+}
+
+#[test]
+fn read_sensors_and_profiles() {
+    for (b, count) in MODELS.into_iter().zip([66, 81]) {
+        let (mut s, dev) = fixture(b);
+        let view = run(&mut s, json!({"op":"read"})).unwrap();
+        let keys = view["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), count);
+        let w = keys.iter().position(|k| k["original"] == 26).unwrap();
+        assert_eq!(keys[w]["range"], 3390);
+        assert_eq!(keys[w]["travel"]["press"], 1700);
+        assert_eq!(view["hz"], 8000);
+        assert_eq!(view["step"], 1);
+        let values = run(&mut s, json!({"op":"depth"})).unwrap();
+        assert_eq!(values[w], 1291);
+        assert_eq!(values.as_array().unwrap().len(), count);
+        assert!(writes(&dev).is_empty());
+        let next = run(&mut s, json!({"op":"switch","profile":3})).unwrap();
+        assert_eq!(next["profile"], 3);
+        assert_eq!(writes(&dev).len(), 1);
+    }
+}
+
+#[test]
+fn verified_changes_include_only_selected_groups() {
+    for board in MODELS {
+        let (mut s, dev) = fixture(board);
+        let before = run(&mut s, json!({"op":"read"})).unwrap();
+        let mut request = apply(json!([change()]));
+        request["keys"][0]["code"] = json!(5);
+        request["light"] = before["light"].clone();
+        request["light"]["brightness"] = json!(54);
+        request["palette"] = before["palette"].clone();
+        request["palette"][2] = json!([15, 160, 255]);
+        let after = run(&mut s, request).unwrap();
+        let changes = writes(&dev);
+        let groups: Vec<_> = changes
+            .iter()
+            .filter(|q| q[..2] == [2, 2])
+            .map(|q| q[2])
+            .collect();
+        assert_eq!(groups, [2, 3, 4]);
+        assert_eq!(changes.len(), 7);
+        assert_eq!(&changes[0][..5], &[4, 2, 2, 2, 1]);
+        assert_eq!(&changes[0][9..15], &[107, 3, 123, 0, 62, 0]);
+        assert_eq!(&changes[0][19..27], &[0, 1, 176, 48, 62, 13, 132, 78]);
+        assert!(changes[0][27..].iter().all(|&n| n == 0));
+        assert_eq!(after["light"]["brightness"], 54);
+        assert_eq!(&dev.0.borrow().palette[12..16], &[255, 160, 15, 43]);
+        let w = after["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["original"] == 26)
+            .unwrap();
+        assert_eq!(w["code"], 5);
+        assert_eq!(w["travel"]["first"], 875);
+    }
+}
+
+#[test]
+fn refuse_bootloader_and_unknown_board_immediately() {
+    for boot in [false, true] {
+        let (mut s, d) = fixture(MODELS[1]);
+        if boot {
+            d.0.borrow_mut().boot = true;
+        } else {
+            d.0.borrow_mut().board = 0x00300002;
+        }
+        assert!(run(&mut s, json!({"op":"read"})).is_err());
+        assert_eq!(d.0.borrow().sent.len(), 1);
+        assert!(run(&mut s, apply(json!([change()]))).is_err());
+        assert!(run(&mut s, json!({"op":"depth"})).is_err());
+        assert!(writes(&d).is_empty());
+    }
+}
+#[test]
+fn validate_the_entire_batch_before_writing() {
+    for field in [
+        "hole",
+        "range",
+        "duplicate",
+        "dead",
+        "code",
+        "light",
+        "fn",
+        "mode",
+    ] {
+        let (mut s, d) = fixture(MODELS[0]);
+        let before = run(&mut s, json!({"op":"read"})).unwrap();
+        let mut second = change();
+        second["col"] = json!(3);
+        let mut req = apply(json!([change(), second]));
+        let b = &mut req["keys"][1];
+        match field {
+            "hole" => {
+                b["row"] = json!(3);
+                b["col"] = json!(12);
+            }
+            "range" => b["travel"]["down"] = json!(3400),
+            "duplicate" => b["col"] = json!(2),
+            "dead" => b["travel"]["top"] = json!(2000),
+            "code" => b["code"] = json!(0xf101),
+            "fn" => {
+                b["row"] = json!(5);
+                b["col"] = json!(10);
+            }
+            "light" => {
+                req["light"] = before["light"].clone();
+                req["light"]["effect"] = json!(200);
+            }
+            _ => b["travel"]["mode"] = json!(9),
+        }
+        assert!(run(&mut s, req).is_err(), "{field}");
+        assert!(writes(&d).is_empty(), "{field}");
+    }
+}
+#[test]
+fn stale_state_and_bad_echo_stop_writes() {
+    for case in 0..3 {
+        let (mut s, d) = fixture(MODELS[0]);
+        run(&mut s, json!({"op":"read"})).unwrap();
+        match case {
+            0 => d.0.borrow_mut().profile = 3,
+            1 => d.0.borrow_mut().bad_echo = true,
+            _ => d.0.borrow_mut().sensors.get_mut(&(2, 2)).unwrap()[20] = 0,
+        }
+        assert!(run(&mut s, apply(json!([change()]))).is_err());
+        assert!(writes(&d).is_empty());
+    }
+}
+#[test]
+fn no_commit_or_retry_when_readback_disagrees() {
+    let (mut s, d) = fixture(MODELS[1]);
+    run(&mut s, json!({"op":"read"})).unwrap();
+    d.0.borrow_mut().ignore_write = true;
+    for _ in 0..2 {
+        assert!(run(&mut s, apply(json!([change()]))).is_err());
+    }
+    let packets = writes(&d);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(&packets[0][..2], &[4, 2]);
+}
+#[test]
+fn no_raw_api() {
+    assert!(serde_json::from_value::<Command>(json!({"op":"raw","bytes":[8,1]})).is_err());
+    let mut req = apply(json!([change()]));
+    req["keys"][0]["calibrate"] = json!(0);
+    assert!(serde_json::from_value::<Command>(req).is_err());
+}
