@@ -159,7 +159,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 64, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 65, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_5eafcc04e7d07f35___convert__closures_____invoke___wasm_bindgen_5eafcc04e7d07f35___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_5eafcc04e7d07f35___JsError___true_);
             return ret;
         },
@@ -473,7 +473,7 @@ async function __wbg_init_once(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('mkod_bg.wasm?v=c72283fcafba', import.meta.url);
+        module_or_path = new URL('mkod_bg.wasm?v=86e7a6721211', import.meta.url);
     }
     const imports = __wbg_get_imports();
 
