@@ -5,14 +5,14 @@ import {
   positions,
   diodeMarkup,
   stripMarkup,
-} from "./boards.js?v=71e59a3ba589";
-import { macroEditor, packProfile, unpackProfile } from "./library.js?v=71e59a3ba589";
-import * as bridge from "./bridge.js?v=71e59a3ba589";
-import { icon } from "./icons.js?v=71e59a3ba589";
-import { encodeGLB, modelFileName } from "./glb.js?v=71e59a3ba589";
-import { switchArt } from "./art.js?v=71e59a3ba589";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=71e59a3ba589";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=71e59a3ba589";
+} from "./boards.js?v=68c8af42b07f";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=68c8af42b07f";
+import * as bridge from "./bridge.js?v=68c8af42b07f";
+import { icon } from "./icons.js?v=68c8af42b07f";
+import { encodeGLB, modelFileName } from "./glb.js?v=68c8af42b07f";
+import { switchArt } from "./art.js?v=68c8af42b07f";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=68c8af42b07f";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=68c8af42b07f";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -3603,7 +3603,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.7.1 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.7.2 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;

@@ -152,7 +152,7 @@ function __wbg_get_imports() {
             const ret = Promise.resolve(arg0);
             return ret;
         },
-        __wbg_setTimeout_31781f8b37d7f9b9: function(arg0, arg1) {
+        __wbg_setTimeout_cbd76fd07b347fb8: function(arg0, arg1) {
             const ret = setTimeout(arg0, arg1 >>> 0);
             return ret;
         },
@@ -495,7 +495,7 @@ async function __wbg_init_once(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('mkod_bg.wasm?v=71e59a3ba589', import.meta.url);
+        module_or_path = new URL('mkod_bg.wasm?v=68c8af42b07f', import.meta.url);
     }
     const imports = __wbg_get_imports();
 
