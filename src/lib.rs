@@ -96,12 +96,44 @@ pub struct Capabilities {
     pub live_depth: bool,
 }
 
+/// O3C exposes the limits next to each value. Keep them out of write commands.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PadOptions {
+    pub press_delay: u16,
+    pub release_delay: u8,
+    pub screen: u8,
+    pub dim: u8,
+    pub off: u8,
+    pub samples: u8,
+    pub disable_led: bool,
+    pub no_bottom: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pad {
+    pub analog: u8,
+    pub model: u16,
+    pub read_only: bool,
+    pub cpu: u32,
+    pub adc: [u32; 2],
+    pub options: Option<PadOptions>,
+    pub limits: Option<PadOptions>,
+    pub editable: Vec<Vec<bool>>,
+    pub fn_leds: Vec<Vec<Led>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Snapshot {
     pub board: Board,
     pub capabilities: Capabilities,
     pub switch_writable: bool,
     pub strip: Option<Strip>,
+    pub double_led: bool,
+    pub split_enabled: Option<bool>,
+    pub lower: Option<Vec<Led>>,
+    pub pad: Option<Pad>,
     pub firmware: String,
     pub protocol: String,
     pub profile: u8,
@@ -139,7 +171,7 @@ pub fn preview(board: Board) -> Snapshot {
                 travel: Travel {
                     mode: u8::from(wasd),
                     press: 1500,
-                    release: 1500,
+                    release: if sayo { 1350 } else { 1500 },
                     first: 1500,
                     down: 200,
                     up: 200,
@@ -154,6 +186,59 @@ pub fn preview(board: Board) -> Snapshot {
         board,
         capabilities: driver::preview_capabilities(board.protocol),
         switch_writable: !sayo,
+        double_led: !sayo,
+        split_enabled: (!sayo).then_some(true),
+        lower: (!sayo).then(|| {
+            vec![
+                Led {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                    custom: false
+                };
+                126
+            ]
+        }),
+        pad: sayo.then(|| Pad {
+            analog: 28,
+            model: 9,
+            read_only: false,
+            cpu: 0,
+            adc: [0; 2],
+            options: Some(PadOptions {
+                press_delay: 0,
+                release_delay: 0,
+                screen: 5,
+                dim: 0,
+                off: 0,
+                samples: 0,
+                disable_led: false,
+                no_bottom: false,
+            }),
+            limits: Some(PadOptions {
+                press_delay: 1000,
+                release_delay: 20,
+                screen: 60,
+                dim: 60,
+                off: 60,
+                samples: 3,
+                disable_led: true,
+                no_bottom: true,
+            }),
+            editable: vec![vec![true; 3]; 5],
+            fn_leds: vec![
+                vec![
+                    Led {
+                        r: 100,
+                        g: 240,
+                        b: 194,
+                        custom: true
+                    };
+                    3
+                ];
+                4
+            ],
+        }),
         strip: (!sayo && board.product_id == 0x3009).then(|| Strip {
             effects: 5,
             light: Light {
@@ -186,12 +271,16 @@ pub fn preview(board: Board) -> Snapshot {
         }),
         firmware: String::new(),
         protocol: String::new(),
-        hz: if sayo { 0 } else { 8000 },
-        rates: if sayo { vec![] } else { driver::RATES.to_vec() },
+        hz: 8000,
+        rates: if sayo {
+            vec![8000, 4000, 2000, 1000]
+        } else {
+            driver::RATES.to_vec()
+        },
         step: 1,
         profile: 0,
         profiles: if sayo {
-            vec!["FN0".into()]
+            (1..=4).map(|i| format!("O3C · {i}")).collect()
         } else {
             (1..=4).map(|n| format!("Профиль {n}")).collect()
         },
@@ -218,10 +307,22 @@ pub fn preview(board: Board) -> Snapshot {
         system_mode: 0,
         layers: {
             let transparent = vec![1u16; base.len()];
-            vec![base, transparent.clone(), transparent.clone(), transparent]
+            if sayo {
+                vec![base, vec![0; 3], vec![0; 3], vec![0; 3], vec![0; 3]]
+            } else {
+                vec![base, transparent.clone(), transparent.clone(), transparent]
+            }
         },
         leds: if sayo {
-            vec![]
+            vec![
+                Led {
+                    r: 100,
+                    g: 240,
+                    b: 194,
+                    custom: true
+                };
+                3
+            ]
         } else {
             vec![
                 Led {

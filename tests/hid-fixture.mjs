@@ -24,6 +24,20 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           record[30] = 0x4f;
           return record;
         });
+        this.options = new Uint8Array(38);
+        this.options.set([0x40, 8], 4);
+        this.options.set([4, 12, 5, 60], 8);
+        this.options.set([0, 1, 0, 3, 11, 0, 200, 0], 20);
+        this.options.set([2, 4, 20, 120, 30, 120], 32);
+        this.lamps = this.records.map((r) => {
+          const lamp = r.slice();
+          lamp.fill(0, 16);
+          lamp.set([23, 45, 67], 20);
+          lamp[52] = 86;
+          return lamp;
+        });
+        this.sensors = [];
+        this.writes = [];
       }
       this.profile = 0;
       this.profileCount = 4;
@@ -32,6 +46,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       this.layers = Array.from({ length: 4 }, () => model.keys.map((key) => key.code));
       this.advanced = new Map();
       this.leds = Array.from({ length: 126 }, () => [255, 255, 255, 0]);
+      this.lower = this.leds.map((v) => v.slice());
       this.calibrating = false;
       this.travel = new Map();
       this.commits = [];
@@ -69,13 +84,48 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         length = view.getUint16(4, true) - 4;
       this.commands.push(cmd);
       let payload = [];
-      if (cmd === 0x00 && !length) payload = [this.boardId, 0, 31, 0];
-      else if (cmd === 0x15 && i === 1 && length === 1) {
+      if (cmd === 0 && !length) {
+        payload = [this.modelCode ?? this.boardId, 0, this.version ?? 31, 0];
+        if (this.analog) payload.push(...Array(8).fill(0), 1, 2, 3, 16, 17, this.analog, 21);
+        if (this.firstAck) {
+          this.firstAck = false;
+          payload = [];
+        }
+        if (this.emptyInfo) payload = [];
+      } else if (cmd === 0x15 && i === 1 && length === 1) {
         this.depthHeader = Array.from(frame.slice(0, 8));
-        payload = [0, 0, 0xe2, 4, 0, 0];
-      } else if (cmd === 0x10 && !length) payload = this.records[i];
-      else if (cmd === 0x10 && length === 56) {
-        if (!this.ignoreWrite) this.records[i] = frame.slice(8, 64);
+        payload = this.shortDepth ? [0, 25, 0] : [0, 0, 0xe2, 4, 0, 0];
+      } else if (cmd === 2 && this.analog && !length) {
+        payload = new Uint8Array(42);
+        const sys = new DataView(payload.buffer);
+        sys.setUint16(12, 0x8089, true);
+        sys.setUint16(14, this.sysPid ?? 9, true);
+        sys.setUint32(18, 144000000, true);
+        sys.setUint32(34, 6000000, true);
+      } else if (cmd === 3 && this.analog) {
+        if (length) {
+          this.writes.push(cmd);
+          this.options = frame.slice(8, 8 + length);
+        } else payload = this.options;
+      } else if (cmd === 16 || (this.analog && (cmd === 17 || cmd === this.analog))) {
+        const list = cmd === 16 ? this.records : cmd === 17 ? this.lamps : this.sensors;
+        if (!list[i]) {
+          const data = new Uint8Array(cmd === 20 ? 16 : 24);
+          if (cmd === 20) data.set([31, 1, 30, 25, 2, 3, 4, 5, 17, 18, 19, 20, 21, 22, 23, 24]);
+          else {
+            data.set([1, 2, 3, 4, 5, 6, 7, 8, 80, 1, 19, 27]);
+            for (const [j, v] of [1500, 1250, 100, 150, 200, 250].entries())
+              new DataView(data.buffer).setUint16(12 + 2 * j, v, true);
+          }
+          list[i] = data;
+        }
+        if (!length) {
+          if (cmd === 20 || cmd === 28) list[i][0]++;
+          payload = list[i];
+        } else if (length === list[i].length) {
+          this.writes.push(cmd);
+          if (!this.ignoreWrite) list[i] = frame.slice(8, 8 + length);
+        } else throw Error("Bad record size");
       } else if (cmd === 0x0d && !length) this.commits.push(cmd);
       else throw Error("Unexpected Sayo command");
       frame.fill(0, 8);
@@ -137,6 +187,17 @@ export function installHid({ catalog = [], initial = [] } = {}) {
               setTimeout(() => hid.plug(0, { rate: y, rateWrites: this.rateWrites }), 60);
             }
           }
+          break;
+        case 0x020a:
+          a[3] = Number(!!this.dual);
+          break;
+        case 0x0212:
+          if (this.split === undefined) a[1] = 255;
+          else a[3] = 1;
+          break;
+        case 0x1307:
+          if (x === 1) a[3] = +this.split;
+          else if (!this.ignoreWrite) this.split = !!y;
           break;
         case 0x020d:
           if (x === 1) view.setUint16(3, this.sleep, true);
@@ -223,11 +284,12 @@ export function installHid({ catalog = [], initial = [] } = {}) {
               if (key.row === y) view.setUint16(4 + key.col * 2, 2400 + key.col, true);
           }
           break;
+        case 0x1303:
         case 0x0503: {
-          const list = x ? this.strip : this.leds;
-          const ready = this.pending.get(x * 256 + y);
+          const list = x ? (group === 19 ? this.lower : this.strip) : this.leds;
+          const ready = this.pending.get(group * 65536 + x * 256 + y);
           if (ready && ready.wait-- === 0) {
-            this.pending.delete(x * 256 + y);
+            this.pending.delete(group * 65536 + x * 256 + y);
             for (let i = 0; i < 15 && y * 15 + i < list.length; i++)
               list[y * 15 + i] = Array.from(ready.bytes.slice(4 + i * 4, 8 + i * 4));
           }
@@ -241,8 +303,10 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           }
           break;
         }
+        case 0x1304:
         case 0x0504:
-          if (!this.ignoreLeds) this.pending.set(x * 256 + y, { wait: 1, bytes: packet.slice() });
+          if (!this.ignoreLeds)
+            this.pending.set(group * 65536 + x * 256 + y, { wait: 1, bytes: packet.slice() });
           break;
         case 0x0601: {
           const rec = this.advanced.get(x * 32 + y);

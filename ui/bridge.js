@@ -13,6 +13,22 @@ if (desktop) {
 
 let wasm, keyboard, usb, models;
 export let activeId = null;
+let cache = Object.create(null);
+let saving = Promise.resolve();
+export const storage = {
+  getItem(key) {
+    return desktop ? (cache[key] ?? null) : localStorage.getItem(key);
+  },
+  setItem(key, data) {
+    if (!desktop) return localStorage.setItem(key, data);
+    cache[key] = data;
+    saving = saving
+      .then(() => native({ op: "settingsPut", key, data }))
+      .catch((e) => {
+        window.dispatchEvent(new CustomEvent("storageError", { detail: e.message }));
+      });
+  },
+};
 const webIds = new WeakMap();
 let nextId = 0;
 let tail = Promise.resolve();
@@ -44,6 +60,7 @@ export async function init(onLost, onChange = () => {}) {
       30000,
     );
     models = await native({ op: "catalog" });
+    cache = await native({ op: "settingsList" });
   } else {
     wasm = await import("./mkod.js");
     await wasm.default();
@@ -88,7 +105,10 @@ export const list = () =>
 // Wait for the addressed response while keeping the original timeout.
 function sparkReply(message, bytes) {
   const op = message[0] * 256 + message[1];
-  const length = [0x0301, 0x0303, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0703].includes(op)
+  if ([0x020a, 0x0212].includes(op) && bytes[0] === 2 && bytes[1] === 255) return true;
+  const length = [
+    0x1301, 0x1303, 0x0301, 0x0303, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0703,
+  ].includes(op)
     ? 4
     : op === 0x0701
       ? 3
@@ -132,8 +152,8 @@ function interfaces() {
     b.alternate ? [b, { ...b, usagePage: b.alternate[0], usage: b.alternate[1] }] : [b],
   );
 }
-function match(device) {
-  return interfaces().find(
+function matches(device) {
+  return interfaces().filter(
     (b) =>
       b.vendorId === device.vendorId &&
       b.productId === device.productId &&
@@ -141,6 +161,7 @@ function match(device) {
   );
 }
 
+const match = (device) => matches(device)[0];
 async function closeDevice() {
   activeId = null;
   if (desktop) return native({ op: "disconnect" });
@@ -189,13 +210,30 @@ export async function connect(choice) {
     try {
       usb = device;
       await device.open();
-      keyboard = new wasm.Keyboard(b.vendorId, b.productId, b.usagePage, b.usage, (id, msg) =>
-        exchange(device, id, msg),
-      );
-      const state = JSON.parse(await keyboard.run('{"op":"read"}'));
-      if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
-      activeId = id;
-      return state;
+      // O3C v1 may expose both report sizes on the same HID handle.
+      // Only retry an initial read on this exact device, never a write.
+      let lastError;
+      for (const iface of matches(device)) {
+        if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
+        keyboard = new wasm.Keyboard(
+          iface.vendorId,
+          iface.productId,
+          iface.usagePage,
+          iface.usage,
+          (reportId, msg) => exchange(device, reportId, msg),
+        );
+        try {
+          const state = JSON.parse(await keyboard.run('{"op":"read"}'));
+          if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
+          activeId = id;
+          return state;
+        } catch (err) {
+          lastError = err;
+          keyboard.free();
+          keyboard = undefined;
+        }
+      }
+      throw lastError;
     } catch (error) {
       await closeDevice();
       throw error;

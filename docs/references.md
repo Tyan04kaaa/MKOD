@@ -95,3 +95,10 @@
 | Unionwell Polar Pro | Кольцо | По виду модели | [Источник](https://www.unionwellgz.com/products/polar-magnetic-switch-pro.html) |
 | Unionwell Polar RGB | Кольцо | По виду модели | [Источник](https://www.unionwellgz.com/products/polar-magnetic-switch-rgb.html) |
 | Unionwell Polar Ice Shine | Кольцо | По виду модели | [Источник](https://kibushop.com/products/unionwell-polar-ice-shine) |
+| Outemu Magnetic Pink | Открытый крест | По виду модели | [Изображение](https://switchoddities.com/products/outemu-magnetic-pink-1) и [ход OTM](https://www.uikobo.com/products/outemu-otm-magnetic-switch-black-red-blue-brown-pink-switch-linear-tactile-no-pins-for-specific-magnetic-mechanical-keyboard) |
+| Outemu Magnetic Peach V2 | Две стенки | По образцу серии | [Silent Peach HE](https://www.camkeys.com.au/products/outemu-magnetic-silent-peach) |
+| Gateron KS-20 Magnetic White | Открытый крест | По виду модели | [Gateron](https://www.gateron.com/products/gateron-ks-20-magnetic-white-switch-set) |
+
+## Клавиатуры
+
+Макеты используют координаты из [каталога Rust](../src/boards.rs). Ориентиры для чёрного корпуса и профиля клавиш SU66 Max взяты со [страницы модели](https://keebforce.com/keebforce-everglide-su66-max/). Использован вариант с тремя отдельными колпачками. Пропорции корпуса, высота и радиусы скругления приблизительны. Для комплектаций O3C использовано [описание вариантов поставки](https://www.walmart.com/ip/20005116079). Модель свитча выбирается вручную.

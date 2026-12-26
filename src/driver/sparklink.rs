@@ -158,17 +158,41 @@ impl<T: Transport> SparkLink<T> {
         Ok(self.get(&[2, 3, 1]).await?[3])
     }
 
+    // 02 0A = two banks on a shared colour bus. Only 02 12 advertises
+    // independently addressable north/south frames (family 13 hex).
+    async fn banks(&mut self) -> (bool, Option<bool>) {
+        if !self.get(&[2, 10, 0]).await.is_ok_and(|f| f[3] == 1) {
+            return (false, None);
+        }
+        if !self.get(&[2, 18, 0]).await.is_ok_and(|f| f[3] == 1) {
+            return (true, None);
+        }
+        let enabled = self
+            .get(&[19, 7, 1])
+            .await
+            .ok()
+            .filter(|f| f[3] <= 1)
+            .map(|f| f[3] == 1);
+        (true, enabled)
+    }
+
     // Read the volatile RGB frame only on request. Never cache this as an override.
     async fn light_frame(&mut self, area: u8) -> Result<Value> {
         let view = &self.state.as_ref().ok_or(STALE)?.view;
         let count = match area {
             0 if view.capabilities.lighting => view.leds.len(),
+            2 => view.lower.as_ref().ok_or(INVALID)?.len(),
             1 => view.strip.as_ref().ok_or(INVALID)?.leds.len(),
             _ => return Err(INVALID.into()),
         };
+        let (family, id) = if area != 1 && view.lower.is_some() {
+            (19, u8::from(area == 2))
+        } else {
+            (5, area)
+        };
         let mut rgb = Vec::with_capacity(count);
         for page in 0..count.div_ceil(15) {
-            let data = self.get(&[5, 3, area, page as u8]).await?;
+            let data = self.get(&[family, 3, id, page as u8]).await?;
             for [b, g, r, _] in data[4..].as_chunks::<4>().0.iter().take(count - rgb.len()) {
                 rgb.push([*r, *g, *b]);
             }
@@ -182,9 +206,13 @@ impl<T: Transport> SparkLink<T> {
             return Err("Неизвестная палитра подсветки.".into());
         }
         let palette = self.get(&[5, 1, area, 1]).await?;
+        let leds = self.pixels(5, area, count).await?;
+        Ok((base, palette, leds))
+    }
+    async fn pixels(&mut self, family: u8, area: u8, count: usize) -> Result<Vec<Led>> {
         let mut leds = Vec::with_capacity(count);
         for page in 0..count.div_ceil(15) {
-            let data = self.get(&[5, 3, area, page as u8]).await?;
+            let data = self.get(&[family, 3, area, page as u8]).await?;
             let remaining = count - leds.len();
             leds.extend(
                 data[4..]
@@ -195,7 +223,7 @@ impl<T: Transport> SparkLink<T> {
                     .map(read_led),
             );
         }
-        Ok((base, palette, leds))
+        Ok(leds)
     }
 
     async fn read(&mut self) -> Result<State> {
@@ -250,10 +278,21 @@ impl<T: Transport> SparkLink<T> {
         };
         let effects = shape(0).map_or(0, |a| a[1]);
         let capabilities = capabilities(v[3], effects);
-        let (light, palette, leds) = if capabilities.lighting {
+        let (light, palette, mut leds) = if capabilities.lighting {
             self.read_zone(0, 126).await?
         } else {
             (lighting(&[0; 64]), [0; 64], Vec::new())
+        };
+        let (double_led, split_enabled) = if capabilities.lighting {
+            self.banks().await
+        } else {
+            (false, None)
+        };
+        let lower = if split_enabled == Some(true) {
+            leds = self.pixels(19, 0, 126).await?;
+            Some(self.pixels(19, 1, 126).await?)
+        } else {
+            None
         };
         let mut strip_palette = [0; 64];
         let mut strip = None;
@@ -320,6 +359,10 @@ impl<T: Transport> SparkLink<T> {
             capabilities,
             switch_writable,
             strip,
+            double_led,
+            split_enabled,
+            lower,
+            pad: None,
             firmware: version(&device[8..12]),
             protocol: version(&v[2..6]),
             profile,
@@ -406,6 +449,18 @@ impl<T: Transport> SparkLink<T> {
                 let reply = self.send(&[2, 5, 2, index], 2).await;
                 return Ok(json!({"reconnect":true,"ack":reply.is_ok()}));
             }
+            Command::SplitLighting { enabled } => {
+                self.check_snapshot().await?;
+                if self.state.as_ref().ok_or(STALE)?.view.split_enabled != Some(!enabled) {
+                    return Err(INVALID.into());
+                }
+                self.state = None;
+                self.send(&[19, 7, 0, u8::from(enabled)], 4).await?;
+                settle(50).await;
+                if self.get(&[19, 7, 1]).await?[3] != u8::from(enabled) {
+                    return Err(VERIFY.into());
+                }
+            }
             Command::Switch { profile } => {
                 let previous = self.state.take().ok_or(STALE)?;
                 if profile as usize >= previous.view.profiles.len()
@@ -428,7 +483,13 @@ impl<T: Transport> SparkLink<T> {
                 palette,
                 leds,
                 strip,
+                lower,
+                pad,
+                fn_leds,
             } => {
+                if pad.is_some() || fn_leds.is_some() {
+                    return Err(INVALID.into());
+                }
                 if system.is_some_and(|mode| mode > 1) {
                     return Err(INVALID.into());
                 }
@@ -438,6 +499,18 @@ impl<T: Transport> SparkLink<T> {
                 }
                 // Construct and validate ALL edits before the first write.
                 let mut edits = plan(&cached, keys, &codes, light, palette, leds.as_deref())?;
+                if cached.view.lower.is_some() {
+                    for edit in &mut edits {
+                        if edit.write[..2] == [5, 4] {
+                            edit.write[0] = 19;
+                            edit.check[0] = 19;
+                        }
+                    }
+                }
+                if let Some(bank) = lower {
+                    let old = cached.view.lower.as_ref().ok_or(INVALID)?;
+                    plan_pixels(&mut edits, 19, 1, old, &bank)?;
+                }
                 if let Some(next) = strip {
                     let old = cached.view.strip.as_ref().ok_or(INVALID)?;
                     if next.effects != old.effects {
@@ -776,7 +849,7 @@ impl<T: Transport> SparkLink<T> {
                     return Err(STALE.into());
                 }
                 let mut payload = edit.write;
-                if payload[..2] == [5, 4] && edit.end < 64 {
+                if matches!(payload[..2], [5 | 19, 4]) && edit.end < 64 {
                     // A partial page can expose the start of the next zone.
                     // Preserve its tail without comparing the running animation.
                     let live = self.get(&edit.check).await?;
@@ -804,7 +877,7 @@ impl<T: Transport> SparkLink<T> {
 
     async fn verify(&mut self, edit: &Edit) -> Result<()> {
         let start = edit.check.len();
-        let led = edit.write[..2] == [5, 4];
+        let led = matches!(edit.write[..2], [5 | 19, 4]);
         for ms in [0, 14, 36, 75, 150] {
             if ms > 0 {
                 settle(ms).await;
@@ -1103,25 +1176,7 @@ fn plan_zone(
     leds: Option<&[Led]>,
 ) -> Result<()> {
     if let Some(want) = leds {
-        if want.len() != zone.leds.len() || want.is_empty() {
-            return Err(INVALID.into());
-        }
-        for (index, (rows, old)) in want.chunks(15).zip(zone.leds.chunks(15)).enumerate() {
-            if rows == old {
-                continue;
-            }
-            let page = index as u8;
-            let mut write = report(&[5, 4, area, page]);
-            for (data, led) in write[4..].as_chunks_mut::<4>().0.iter_mut().zip(rows) {
-                data.copy_from_slice(&[led.b, led.g, led.r, if led.custom { 255 } else { 0 }]);
-            }
-            edits.push(Edit {
-                group: 3,
-                write,
-                check: vec![5, 3, area, page],
-                end: 4 + rows.len() * 4,
-            });
-        }
+        plan_pixels(edits, 5, area, zone.leds, want)?;
     }
     let old = colors(zone.palette);
     if let Some(rgb) = palette.filter(|p| p != &old) {
@@ -1166,6 +1221,35 @@ fn plan_zone(
             ]),
             check: vec![5, 1, area, 0],
             end: 10,
+        });
+    }
+    Ok(())
+}
+
+fn plan_pixels(
+    edits: &mut Vec<Edit>,
+    family: u8,
+    area: u8,
+    previous: &[Led],
+    want: &[Led],
+) -> Result<()> {
+    if want.len() != previous.len() || want.is_empty() {
+        return Err(INVALID.into());
+    }
+    for (index, (rows, old)) in want.chunks(15).zip(previous.chunks(15)).enumerate() {
+        if rows == old {
+            continue;
+        }
+        let page = index as u8;
+        let mut write = report(&[family, 4, area, page]);
+        for (data, led) in write[4..].as_chunks_mut::<4>().0.iter_mut().zip(rows) {
+            data.copy_from_slice(&[led.b, led.g, led.r, if led.custom { 255 } else { 0 }]);
+        }
+        edits.push(Edit {
+            group: 3,
+            write,
+            check: vec![family, 3, area, page],
+            end: 4 + rows.len() * 4,
         });
     }
     Ok(())

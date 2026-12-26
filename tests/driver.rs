@@ -192,7 +192,7 @@ impl Transport for Stub {
             [2, 5, 1, ..] => a[3] = dev.rate,
             [2, 5, 2, value, ..] => dev.rate = value,
             [2, 12, 0, ..] => a[3] = 1,
-            [2, 7, 0, ..] => (),
+            [2, 7 | 10, 0, ..] => (),
             [2, 8, 0, ..] => {
                 a[3] = u8::from(dev.effects > 0);
                 a[5] = dev.effects;

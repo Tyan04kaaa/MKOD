@@ -5,7 +5,7 @@ import { installHid } from "./hid-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { switches, hubProfile, presetTravel } from "../dist/switches.js";
 
-assert.equal(new Set(switches.map((s) => s.id)).size, 89);
+assert.equal(new Set(switches.map((s) => s.id)).size, 92);
 assert.equal(new Set(switches.map((s) => s.brand)).size, 18);
 assert.equal(switches.filter((s) => s.brand === "Wuque Studio").length, 14);
 const catalogTravel = Object.fromEntries(switches.map((s) => [s.id, s.travel]));
@@ -17,7 +17,7 @@ assert.equal(catalogTravel["TTC / RGB King"], 3400);
 assert.equal(catalogTravel["Unionwell / Polar Pro+"], 3500);
 assert.equal(catalogTravel["Outemu / Chixiao"], 3500);
 assert.equal(catalogTravel["HUANO / Starry Pupil"], 3550);
-assert.ok(switches.every((s) => s.travel % 10 === 0 && s.travel >= 3200 && s.travel <= 4000));
+assert.ok(switches.every((s) => s.travel % 10 === 0 && s.travel >= 3200 && s.travel <= 4100));
 const axes = switches.flatMap((sw) => (sw.axis ? [sw.axis] : []));
 assert.equal(new Set(axes).size, axes.length);
 for (const sw of switches) {
@@ -332,8 +332,140 @@ for (const [usagePage, usage] of [
   console.log("SayoDevice O3C USB simulation passed on", usagePage.toString(16));
 }
 
-// Previously granted keyboards are discovered without a permission request.
+{
+  // Only the short report endpoint responds on this dual-collection v1.
+  const device = hid.create(catalog[2], {
+    analog: 20,
+    collections: [
+      { usagePage: 0xff11, usage: 1 },
+      { usagePage: 0xff12, usage: 2 },
+    ],
+  });
+  hid.requestDevice = async () => [device];
+  const state = await bridge.connect();
+  assert.equal(state.board.usagePage, 0xff11);
+  assert.equal(state.pad.analog, 20);
+  assert.deepEqual(device.writes, []);
+  await bridge.disconnect();
+}
+// Firmware advertises either a linked pair or two independently addressed banks.
+for (const split of [undefined, false, true]) {
+  const device = hid.create(catalog[0], { dual: true, split });
+  hid.requestDevice = async () => [device];
+  let state = await bridge.connect();
+  assert.equal(state.double_led, true);
+  assert.equal(state.split_enabled, split ?? null);
+  const apply = (edits) => bridge.run({ op: "apply", profile: 0, keys: [], ...edits });
+  if (split === undefined) {
+    assert.equal(state.lower, null);
+    const result = await apply({ light: { ...state.light, power: 2 } });
+    assert.equal(result.light.power, 2);
+    const before = device.commits.length;
+    await assert.rejects(apply({ lower: state.leds }));
+    assert.equal(device.commits.length, before);
+    assert(!device.commands.some((c) => c >> 8 === 19));
+  } else {
+    if (!split) state = await bridge.run({ op: "splitLighting", enabled: true });
+    assert.equal(state.lower.length, 126);
+    const red = { r: 230, g: 1, b: 4, custom: true },
+      blue = { r: 8, g: 4, b: 216, custom: true };
+    state.leds[23] = red;
+    state.lower[23] = blue;
+    state.lower[125] = blue;
+    const result = await apply({ leds: state.leds, lower: state.lower });
+    assert.deepEqual(result.leds[23], red);
+    assert.deepEqual(result.lower[23], blue);
+    assert.deepEqual(result.lower[125], blue);
+    assert.deepEqual((await bridge.run({ op: "lightFrame", area: 2 }))[23], [8, 4, 216]);
+    assert.equal(device.strip[23][3], 0);
+    assert(!device.commands.includes(0x0504));
+    assert.equal(device.commands.filter((c) => c === 0x1304).length, 3);
+  }
+  await bridge.disconnect();
+}
+console.log("Linked, switchable and independent LED banks passed");
+
+for (const analog of [20, 28]) {
+  const device = hid.create(catalog[2], {
+    analog,
+    firstAck: true,
+    shortDepth: analog === 20,
+    collections:
+      analog === 20 ? [{ usagePage: 0xff11, usage: 1 }] : [{ usagePage: 0xff12, usage: 2 }],
+  });
+  hid.requestDevice = async () => [device];
+  const state = await bridge.connect();
+  assert.equal(state.pad.analog, analog);
+  assert.equal(state.pad.cpu, 144000000);
+  assert.deepEqual(state.rates, [8000, 4000, 2000, 1000]);
+  assert.equal(state.hz, 1000);
+  assert.equal(state.keys[0].travel.first, 1500);
+  assert.equal(state.keys[1].travel.down, 200);
+  assert.equal(state.step, analog === 20 ? 50 : 1);
+  assert.equal(state.layers.length, 5);
+  assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+  const apply = (args) => bridge.run({ op: "apply", profile: 0, keys: [], ...args });
+  const { travel, code } = state.keys[0];
+  const change = {
+    row: 0,
+    col: 0,
+    code,
+    travel: { ...travel, mode: analog === 20 ? 1 : 3, first: 1200, press: 1200, release: 1050 },
+  };
+  const preset = { curve: 0, range: 3200 };
+  const next = {
+    ...state.pad.options,
+    pressDelay: 0,
+    releaseDelay: 0,
+    screen: 10,
+    disableLed: true,
+  };
+  const leds = structuredClone(state.leds);
+  leds[1] = { r: 30, g: 113, b: 227, custom: true };
+  await assert.rejects(apply({ keys: [change], pad: { ...next, screen: 255 } }));
+  assert.deepEqual(device.writes, []);
+  await bridge.run({ op: "read" });
+  await assert.rejects(apply({ keys: [{ ...change, preset: { ...preset, range: 3221 } }] }));
+  assert.deepEqual(device.writes, []);
+  await bridge.run({ op: "read" });
+  const result = await apply({
+    keys: [analog === 28 ? { ...change, preset } : change],
+    codes: [{ layer: 4, row: 0, col: 1, code: 5 }],
+    pad: next,
+    leds,
+  });
+  assert.deepEqual(device.commits, [13]);
+  assert.equal(result.keys[0].range, analog === 28 ? 3200 : 4000);
+  assert.deepEqual(result.keys[0].travel, change.travel);
+  assert.deepEqual(result.leds, leds);
+  assert.equal(device.lamps[1][52], 86);
+  assert.equal(result.layers[4][1], 5);
+  assert.equal(device.records[1][30], 79);
+  assert.equal(device.options[4], 0x48);
+  assert.deepEqual(result.pad.options, next);
+  if (analog === 28) assert.equal(device.sensors[0][10], 19);
+  else assert.equal(device.sensors[0][14], 23);
+  await bridge.run({ op: "rate", hz: 8000 });
+  assert.equal((await bridge.connect()).hz, 8000);
+  assert.deepEqual(device.commits, [13, 13]);
+  device.modelCode = 3;
+  const count = device.writes.length;
+  assert.equal((await bridge.connect()).pad.readOnly, true);
+  await assert.rejects(apply({ keys: [change] }));
+  assert.equal(device.writes.length, count);
+  device.sysPid = 99;
+  await assert.rejects(bridge.connect(), /SysInfo/);
+  device.sysPid = 9;
+  device.emptyInfo = true;
+  assert.equal((await bridge.connect()).pad.readOnly, true);
+  device.records[2][4] = 0;
+  await assert.rejects(bridge.connect(), /раскладка/);
+  assert.equal(device.writes.length, count);
+  await bridge.disconnect();
+}
+console.log("O3C v1/v2 sensor, five-layer mapping, timing, profile LED and identity checks passed");
 // An unrelated manufacturer, usage or marketing name must not open a session.
+// Previously granted keyboards are discovered without a permission request.
 const unrelated = hid.create(catalog[0], { vendorId: 0x1234 });
 const wrongPage = hid.create(catalog[1], { collections: [{ usagePage: 1, usage: 6 }] });
 const first = hid.create(catalog[1], { productName: "SU75 Ultra" });

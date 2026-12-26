@@ -38,8 +38,8 @@ export async function checkDiscovery(page) {
   assert.equal(await page.textContent("#model"), models[0].board.name);
   assert.equal(await page.locator(".key").count(), 66);
   await click("#currentSwitch");
-  assert.equal(await page.locator(".tile-card").count(), 89);
-  assert.equal(await page.locator("#maker option").count(), 19);
+  assert.equal(await page.locator(".tile-card").count(), 92);
+  assert.equal(await page.locator("#maker option").count(), 20);
   await page.selectOption("#maker", "Gateron");
   await page.fill("#query", "jade");
   await page.selectOption("#length", "mid");
@@ -147,7 +147,7 @@ export async function checkDiscovery(page) {
   await until(() => navigator.hid.devices[0].leds.some((l) => l[3] === 255));
   await click("#readColors");
   await page.waitForSelector("[data-sample]");
-  assert.equal(await page.locator("[data-sample]").count(), 66);
+  assert.equal(await page.locator("[data-sample]").count(), 68);
   assert.equal(await page.locator("[data-sample]").first().getAttribute("data-sample"), "#ff5d8f");
   await page.locator("[data-sample]").first().click();
   assert.equal(await page.isEnabled("#save"), false);

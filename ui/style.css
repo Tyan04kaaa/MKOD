@@ -2793,3 +2793,360 @@ body[data-tab="light"] footer {
     padding: 12px;
   }
 }
+
+/* Satin black case with a distinct front lip and a shallow keycap dish. */
+#keyboard {
+  background: linear-gradient(160deg, #292e34, #101216 66%, #1c1f24);
+  border-color: #464b52 #30343a #25292f;
+  box-shadow:
+    inset 0 1px #ffffff1c,
+    0 3px #0c0e12,
+    0 5px #07090b,
+    0 17px 28px -10px #000b;
+}
+#matrix {
+  background: #07090c;
+  outline-color: #0a0b0d;
+}
+.key {
+  --f1: #2c3138;
+  --f2: #181b20;
+  --edge: #51575f;
+  --rim: #0f1115;
+  --fg: #eff1f5;
+}
+.key::after {
+  background:
+    linear-gradient(130deg, #ffffff04, transparent 65%),
+    linear-gradient(165deg, var(--f1), var(--f2) 87%);
+  box-shadow:
+    inset 0 0.09cqw var(--edge),
+    inset 0.07cqw 0 #ffffff12,
+    inset -0.08cqw 0 #ffffff0a,
+    inset 0 -0.09cqw #ffffff10,
+    0 0.19cqw 0.1cqw #0004;
+}
+.key::before {
+  background: linear-gradient(110deg, #ffffff0a, transparent 14% 87%, #0002), var(--rim);
+}
+.pad .key.values small {
+  font-size: 4cqw;
+  bottom: 5.4cqw;
+}
+.pad .key.values > span {
+  transform: translateY(-4cqw);
+}
+.knob {
+  background:
+    radial-gradient(circle, #22262d, #111318 65%, transparent 66%),
+    repeating-conic-gradient(#171b21 0deg 3deg, #495059 4deg 6deg);
+  border-color: #191b21;
+}
+#viewBoard {
+  position: absolute;
+  right: 0;
+  top: 2px;
+  font-size: 12px;
+  min-height: 29px;
+  padding: 4px 9px;
+  z-index: 2;
+  background: #181d20;
+  color: var(--muted);
+  gap: 6px;
+}
+#viewBoard svg {
+  width: 16px;
+  height: 16px;
+}
+#modal:has(#board3d) {
+  width: min(1100px, 96vw);
+}
+#board3d {
+  width: 100%;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+  background: radial-gradient(ellipse at center, #2f383f, #111518);
+  border-radius: 14px;
+}
+#board3d:active {
+  cursor: grabbing;
+}
+
+/* North and south lights have separate hit areas, even on split space. */
+.key .diode {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 34%;
+  cursor: crosshair;
+  display: grid;
+  place-items: center;
+}
+.key .diode[data-bank="lower"] {
+  inset: auto 0 0;
+  height: 39%;
+}
+.key .diode::before {
+  content: "";
+  width: 1.4cqw;
+  height: 0.63cqw;
+  min-height: 3px;
+  border-radius: 1cqw;
+  background: var(--dot);
+  box-shadow:
+    0 0 0 1px #030405,
+    0 0 0.65cqw var(--dot),
+    0 0 1.3cqw color-mix(in srgb, var(--dot), transparent 55%);
+}
+.pad .key .diode::before {
+  width: 7cqw;
+  height: 2.2cqw;
+}
+.key .diode:hover::before {
+  outline: 1px solid #fff;
+  outline-offset: 2px;
+}
+body[data-tab="light"] .key {
+  --fg: #f2f5f7;
+  --edge: #444a50;
+  --rim: #131519;
+  cursor: crosshair;
+}
+body[data-tab="light"] .key::before {
+  box-shadow: 0 0.12cqw 0.12cqw #0007;
+}
+body[data-tab="light"] #keyboard #matrix .key {
+  animation: none;
+}
+.ink-row.banks {
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.banks b {
+  font-weight: 550;
+  color: var(--muted);
+  margin-right: 4px;
+}
+.banks .tool-note {
+  margin: 0 0 0 auto;
+}
+.banks [aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.timing {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 14px 0;
+}
+.timing div {
+  background: #141a1d;
+  padding: 11px;
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.timing b {
+  display: block;
+  color: var(--fg);
+  margin-top: 4px;
+  font-size: 14px;
+}
+#padForm .preset-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+#padForm input[type="checkbox"] {
+  width: 21px;
+  accent-color: var(--accent);
+}
+#panel .act .field:not(.big) {
+  margin-block: 20px;
+}
+#panel article .tool-note {
+  font-size: 13px;
+  margin-top: 16px;
+  color: var(--muted);
+}
+
+#modal:has(#padForm) {
+  width: min(610px, 94vw);
+}
+#padForm .preset-fields label {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+}
+#padForm .preset-fields label:has([type="checkbox"]) {
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: start;
+  gap: 8px;
+}
+#padForm input[type="checkbox"] {
+  flex: none;
+}
+#padStroke {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  height: 36px;
+  color: var(--fg);
+  border-radius: 8px;
+  padding-inline: 8px;
+}
+body[data-tab="light"] .stage {
+  padding-top: 36px;
+}
+body[data-tab="light"] #matrix .key.custom-led {
+  --f1: color-mix(in srgb, var(--north) 38%, #182025);
+  --f2: color-mix(in srgb, var(--south, var(--north)) 37%, #0f141a);
+}
+#stripLeds.ring {
+  grid-template: 36px 1fr 36px/36px 1fr 36px;
+  padding: 7px;
+  gap: 4px;
+  background: linear-gradient(155deg, #242931, #0b0d10);
+  border: 1px solid #343939;
+  border-radius: 16px;
+}
+.ring > div {
+  display: flex;
+  gap: 4px;
+}
+.ring .north {
+  grid-area: 1/2;
+}
+.ring .south {
+  grid-area: 3/2;
+}
+.ring .west {
+  grid-area: 2/1;
+  flex-direction: column;
+}
+.ring .east {
+  grid-area: 2/3;
+  flex-direction: column;
+}
+#brush .ring button[data-pixel] {
+  flex: 1;
+  min-height: 26px;
+  min-width: 0;
+}
+.ring .strip-center {
+  grid-area: 2/2;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #101417;
+  border-radius: 10px;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ring .strip-center b {
+  color: var(--fg);
+  font-size: 22px;
+}
+#keyboard.scene {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  position: relative;
+  filter: drop-shadow(0 11px 12px #0009);
+}
+#boardScene {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.scene #matrix {
+  background: none;
+  outline: none;
+}
+.scene .key {
+  font-size: 1.34cqw;
+  font-weight: 650;
+  color: #f4f5f7 !important;
+}
+.scene .key.small {
+  font-size: 1.04cqw;
+}
+.scene .key[aria-pressed="true"] {
+  color: #0b3028 !important;
+  font-weight: 780;
+}
+.scene .key::before,
+.scene .key::after {
+  display: none;
+}
+.scene .key:hover {
+  outline: 1px solid #d4fefb90;
+  outline-offset: -0.29cqw;
+}
+.scene .key.values small,
+.scene .key.remap small {
+  bottom: 1.39cqw;
+  font-size: 0.99cqw;
+}
+.scene .key.full,
+.scene .key.pressed,
+.scene .key.advset,
+.scene .key.cal0,
+.scene .key.cal1,
+.scene .key.cal2 {
+  box-shadow:
+    inset 0 0 0 0.26cqw var(--f1),
+    inset 0 0 1.1cqw 0.37cqw color-mix(in srgb, var(--f2) 65%, transparent);
+}
+body[data-tab="light"] .scene .key.custom-led::after {
+  display: block;
+  inset: 9% 7% 12%;
+  background: linear-gradient(var(--f1), #181a1d65 48%, var(--f2));
+  box-shadow: none;
+}
+body[data-tab="light"] .scene .key:has([data-space="1"])::after,
+body[data-tab="light"] .scene .key:has([data-space="5"])::after {
+  display: none;
+}
+.scene .diode::before {
+  width: 1.66cqw;
+  height: 0.68cqw;
+}
+.scene .diode[data-space]:not([data-space=""])::before {
+  width: 2.22cqw;
+}
+.scene .key .diode {
+  z-index: 1;
+}
+@media (max-width: 570px) {
+  #padForm .preset-fields {
+    grid-template-columns: 1fr;
+  }
+  .ring > div {
+    gap: 2px;
+  }
+  #stripLeds.ring {
+    grid-template: 28px 1fr 28px/26px 1fr 26px;
+    gap: 2px;
+  }
+}
+
+#padForm {
+  margin-top: 12px;
+}
+#toolbar [data-led-layer][aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}

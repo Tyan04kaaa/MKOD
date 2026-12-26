@@ -50,8 +50,7 @@ function faceNormal(a, b, c) {
 
 // Closed radial lofts allow clear wall thickness, tapered wells, and an open
 // socket for the keycap. A real helical sweep forms the compression spring.
-export function switchMesh(sw, compact = false) {
-  const [roof, H, corner, clips, window, body] = shells[sw.shell];
+function primitives(compact) {
   const fine = compact ? 1 : 3,
     steps = compact ? 12 : 32;
   const parts = [];
@@ -130,6 +129,13 @@ export function switchMesh(sw, compact = false) {
       ],
       true,
     );
+  return { parts, material, poly, join, loft, rounded, circle, box, pin, collar, steps, fine };
+}
+
+export function switchMesh(sw, compact = false) {
+  const [roof, H, corner, clips, window, body] = shells[sw.shell];
+  const { parts, material, poly, join, loft, rounded, circle, box, pin, collar, steps, fine } =
+    primitives(compact);
   const sides = [-1, 1];
   const crystalline = sw.shell === "diamond",
     deep = sw.travel / 1000;
@@ -320,7 +326,7 @@ export function switchMesh(sw, compact = false) {
         ? 58
         : 100;
   material("Stem", "Slider", sw.stem, stemOpacity);
-  surface.recess = H;
+  parts.at(-1).recess = H;
   const platform = H - 0.84;
   const diameter = roundGuard ? 6.67 : squareGuard ? 6.5 : 6.01;
   if (roundGuard) pin(0, platform, 0, diameter / 2, 1.05);
@@ -483,5 +489,165 @@ export function switchMesh(sw, compact = false) {
   }
   material("Magnet", "Magnet", "#a2acba", 100, 0.86);
   pin(0, H - deep - 0.98, 0, 1.54, deep - 1.33);
+  return parts;
+}
+
+// Y-up, 19.05 mm pitch. The editor and the mesh share the same quarter-unit
+// positions, including the three independent space bars and the F-row gap.
+// LED locations and switch addresses are different. The outer two
+// spacebars have two locations each, independent of their key assignment.
+export function positions(state, key) {
+  const col = key.col;
+  const many = state.board.productId === 0x3009 && key.row === 5;
+  const cols = many && col === 4 ? [4, 5] : many && col === 8 ? [7, 8] : [col];
+  return cols.map((column, i) => ({
+    idx: state.pad ? column : key.row * 21 + column,
+    fraction: (i + 0.5) / cols.length,
+    span: 1 / cols.length,
+    number: many && key.original === 44 ? column - 3 : null,
+  }));
+}
+export function boardLayout(state) {
+  const unit = 19.05 / 4,
+    pad = !!state.pad;
+  const width = Math.max(...state.keys.map((k) => k.x + k.width)) * unit;
+  const depth = Math.max(...state.keys.map((k) => k.y + 4)) * unit + (pad ? 21 : 0);
+  const caps = state.keys.map((k) => ({
+    x: (k.x + k.width / 2) * unit - width / 2,
+    z: (k.y + 2) * unit + (pad ? 21 : 0) - depth / 2,
+    w: k.width * unit - 1.05,
+    h: 18 + (pad ? 0 : [1.3, 1.75, 1.1, 0.5, 0, 0.65][k.row]),
+    tilt: pad ? 0 : [-0.045, -0.035, 0.015, 0.055, 0.095, 0.07][k.row],
+    key: k,
+  }));
+  return { pad, width, depth, caps };
+}
+
+export function keyboardMesh(state, selected = new Set(), lighting = false) {
+  const { parts, material, loft, rounded, box, circle, pin } = primitives(false);
+  const { pad, width, depth, caps } = boardLayout(state);
+  const su66 = state.board.productId === 0x3009;
+  const edge = pad ? 4 : su66 ? 4.3 : 6,
+    W = width + 2 * edge,
+    D = depth + 2 * edge;
+  const shell = (y, inset) =>
+    rounded(0, y, 0, W - 2 * inset, D - 2 * inset, (su66 ? 4.6 : edge + 2) - inset, 8);
+  material("Body", "Anodized graphite", "#191d22", 100, 0.45);
+  loft([shell(0, 2.1), shell(1.7, 0.45), shell(3, 0.15), shell(8, 0.15), shell(9, 0.8)]);
+  material("Body", "Seam", "#08090b");
+  loft([shell(5.2, 0), shell(5.75, 0)]);
+  material("Body", "Top bezel", "#272c32", 100, 0.32);
+  loft(
+    [
+      shell(6, 0.06),
+      shell(10, 0.06),
+      shell(10.7, 0.75),
+      shell(10.7, edge - 1),
+      shell(9, edge - 0.4),
+    ],
+    true,
+  );
+  material("Body", "Switch plate", "#050709");
+  box(0, 9, 0, width + 0.6, 0.25, depth + 0.6, 1);
+  material("Body", "USB-C", "#090a0c");
+  box(su66 ? -width * 0.38 : 0, 3.6, -D / 2, 9, 3.4, 1, 0.45);
+  if (su66) {
+    // Narrow chamfered aluminium frame, light guide and stepped rubber feet.
+    material("Body", "Perimeter diffuser", "#454953", 100, 0.22);
+    loft([shell(5.26, -0.025), shell(5.68, -0.025)]);
+    material("Body", "Machined bevel", "#41464e", 100, 0.33);
+    loft([shell(10.15, 0.17), shell(10.57, 0.6), shell(10.66, 0.76)], true);
+    material("Body", "Feet", "#101114");
+    for (const x of [-1, 1])
+      for (const side of [-1, 1])
+        box(
+          x * (W / 2 - 20),
+          side < 0 ? -4 : -1,
+          side * (D / 2 - 9),
+          20,
+          side < 0 ? 4.2 : 1.1,
+          5,
+          1.9,
+        );
+    material("Body", "Rear grille", "#0b0d11");
+    for (let i = -36; i <= 36; i++) box(i * 2.75, 2.45, -D / 2 + 0.09, 0.95, 2, 0.24, 0.08);
+  }
+  if (pad) {
+    const x = width / 2 - 9,
+      z = -depth / 2 + 10;
+    material("Display", "Black glass", "#080f18", 100, 0.2);
+    box(-10, 9.2, z, 34, 1.6, 15, 1.7, 0.36);
+    material("Display", "Signal", "#66eec2");
+    for (let i = 0; i < 15; i++) {
+      const height = 1 + Math.pow(Math.sin(i * 1.96), 4) * 6;
+      box(-23 + i * 1.83, 10.82, z + 4 - height / 2, 1.1, 0.15, height);
+    }
+    material("Dial", "Knurled wheel", "#31373c", 100, 0.55);
+    const ring = (h, r, teeth = 0) =>
+      circle(x, h, z, r, 128).map(([a, y, b], i) => [
+        a + (i % 2 ? teeth * (a - x) : 0),
+        y,
+        b + (i % 2 ? teeth * (b - z) : 0),
+      ]);
+    loft([ring(9.2, 7), ring(10, 7.6, 0.034), ring(16.8, 7.6, 0.034), ring(17.6, 7.1)]);
+    material("Dial", "Insert", "#1d2228");
+    pin(x, 17.6, z, 6.7, 0.3);
+    material("Dial", "Index", "#c7ffe7");
+    box(x, 17.9, z - 4.8, 0.48, 0.17, 2.7);
+  }
+  for (const [i, { x, z, w, h, key, tilt }] of caps.entries()) {
+    const group = "Key " + key.row + "-" + key.col;
+    const color = !lighting && selected.has(i) ? "#57efbb" : su66 ? "#25272d" : "#24292f";
+    const slice = (y, inset, r, shift = 0, slope = 0) =>
+      rounded(x, y, z + shift, w - inset * 2, 18 - inset * 2, r, 5).map(([x1, y1, z1]) => [
+        x1,
+        y1 + (z1 - z - shift) * slope,
+        z1,
+      ]);
+    // Sculpted front wall, shallow concave top; spacebars have convex faces.
+    const space = key.original === 44;
+    material(group, "Skirt", !lighting && selected.has(i) ? "#209d79" : "#101216");
+    loft(
+      [
+        slice(10, 0.22, 1.48),
+        slice(10.25, 0, 1.4),
+        slice(11.4, 0, 1.4),
+        slice(h - 1.2, 1.35, 1.4, -0.42, tilt),
+      ],
+      true,
+    );
+    material(group, "Double shot", color);
+    loft([
+      slice(h - 1.2, 1.35, 1.4, -0.42, tilt),
+      slice(h - 0.46, 1.56, 1.42, -0.5, tilt),
+      slice(h - 0.12, 1.96, 1.38, -0.55, tilt),
+      slice(h, 2.26, 1.34, -0.6, tilt),
+      slice(h + (space ? 0.36 : -0.24), 3.25, 1.22, -0.6, tilt),
+      slice(h + (space ? 0.66 : -0.46), 5, 1.1, -0.6, tilt),
+    ]);
+    if (key.original === 9 || key.original === 13) {
+      material(group, "Homing bar", "#44494f");
+      box(x, h - 0.12, z + 5, 3, 0.44, 0.55);
+    }
+    if (
+      lighting &&
+      state.light.power &&
+      state.light.brightness &&
+      !state.pad?.options?.disableLed
+    ) {
+      for (const { idx, fraction } of positions(state, key))
+        for (const sign of state.double_led ? [-1, 1] : [-1]) {
+          const led = (sign === 1 && state.lower ? state.lower : state.leds)[idx];
+          if (!led || (!(state.light.power & (sign === 1 ? 1 : 2)) && state.double_led)) continue;
+          const rgb = led.custom ? [led.r, led.g, led.b] : state.palette[state.light.slot];
+          material(
+            group,
+            sign === 1 ? "South" : "North",
+            "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join(""),
+          );
+          box(x + w * (fraction - 0.5), h + 0.15, z + 5.35 * sign - 0.6, 5, 0.3, 0.9, 0.3);
+        }
+    }
+  }
   return parts;
 }

@@ -115,6 +115,9 @@ pub enum Command {
     Rate {
         hz: u16,
     },
+    SplitLighting {
+        enabled: bool,
+    },
     Switch {
         profile: u8,
     },
@@ -128,6 +131,10 @@ pub enum Command {
         palette: Option<[[u8; 3]; 8]>,
         leds: Option<Vec<Led>>,
         strip: Option<crate::Strip>,
+        lower: Option<Vec<Led>>,
+        pad: Option<crate::PadOptions>,
+        #[serde(rename = "fnLeds")]
+        fn_leds: Option<Vec<Vec<Led>>>,
     },
     RenameProfile {
         profile: u8,
@@ -178,7 +185,13 @@ enum Backend<T> {
 pub(crate) fn preview_capabilities(protocol: Protocol) -> Capabilities {
     match protocol {
         Protocol::SparkLinkV2 => sparklink::capabilities(3, 20),
-        Protocol::SayoV2 => sayo::CAPABILITIES,
+        Protocol::SayoV2 => Capabilities {
+            actuation: true,
+            rapid_trigger: true,
+            dead_zones: true,
+            lighting: true,
+            ..sayo::CAPABILITIES
+        },
     }
 }
 

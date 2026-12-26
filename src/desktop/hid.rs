@@ -39,11 +39,13 @@ impl Transport for Native {
                 // Depth polling can leave stale row replies in the HID queue.
                 // Only a reply echoing this request header belongs to the caller.
                 let header = match bytes {
-                    [3..=5, 1 | 3, ..] | [6, 1, ..] | [7, 3, ..] => 4,
+                    [3..=5 | 19, 1 | 3, ..] | [6, 1, ..] | [7, 3, ..] => 4,
                     [7, 1, ..] => 3,
                     _ => 2,
                 };
-                if frame.starts_with(&bytes[..header]) {
+                if frame.starts_with(&bytes[..header])
+                    || (matches!(bytes, [2, 10 | 18, 0, ..]) && frame.starts_with(&[2, 255]))
+                {
                     return Ok(frame.to_vec());
                 }
                 continue;

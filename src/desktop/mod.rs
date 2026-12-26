@@ -1,4 +1,5 @@
 mod hid;
+mod profiles;
 
 use hid::Devices;
 use mkod::{Command, MODELS, Result, preview};
@@ -138,6 +139,8 @@ fn dispatch(devices: &mut Devices, body: &str) -> Result<Value> {
             devices.disconnect();
             Ok(Value::Null)
         }
+        "settingsList" => profiles::list(),
+        "settingsPut" => profiles::put(&request),
         "ping" => Ok(Value::Null),
         "run" => devices.run(
             device_id()?,
@@ -209,6 +212,7 @@ fn serve(mut devices: Devices, open: bool) -> Result<()> {
                     include_bytes!("../../ui/index.html"),
                 ),
                 "/style.css" => ("text/css", include_bytes!("../../ui/style.css")),
+                "/boards.js" => ("text/javascript", include_bytes!("../../ui/boards.js")),
                 "/library.js" => ("text/javascript", include_bytes!("../../ui/library.js")),
                 "/app.js" => ("text/javascript", include_bytes!("../../ui/app.js")),
                 "/bridge.js" => ("text/javascript", include_bytes!("../../ui/bridge.js")),
@@ -232,7 +236,7 @@ fn serve(mut devices: Devices, open: bool) -> Result<()> {
             && req.url() == "/api"
             && header(&req, "Origin") == origin
             && header(&req, "X-MKOD") == token
-            && req.body_length().is_some_and(|n| n <= 65536)
+            && req.body_length().is_some_and(|n| n <= 320 * 1024)
         {
             let mut body = String::new();
             if req.as_reader().read_to_string(&mut body).is_err() {

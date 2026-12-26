@@ -16,7 +16,7 @@ function linear(hex) {
 
 // The same geometry and materials drive the viewer and the standalone files.
 // Keep each moving component a separate, named object in glTF's Y-up space.
-export function encodeGLB(sw) {
+export function encodeGLB(sw, mesh = switchMesh(sw)) {
   const doc = {
     asset: { version: "2.0", generator: "MKOD" },
     scene: 0,
@@ -32,7 +32,7 @@ export function encodeGLB(sw) {
       reference: sw.reference,
       evidence: sw.evidence,
       dimensions: "Estimated for visualization",
-      nominalTravelMm: sw.travel / 1000,
+      nominalTravelMm: sw.travel ? sw.travel / 1000 : undefined,
     },
   };
   const buffers = [],
@@ -59,7 +59,7 @@ export function encodeGLB(sw) {
       }) - 1
     );
   }
-  for (const part of switchMesh(sw)) {
+  for (const part of mesh) {
     const { group, name, vertices, indices, opacity, metal, color } = part;
     if (!groups.has(group)) {
       const mesh = doc.meshes.length;
