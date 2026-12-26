@@ -94,8 +94,18 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           payload = [];
         }
         if (this.emptyInfo) payload = [];
-      } else if (cmd === 0x15 && i === 1 && length === 1) {
+      } else if (cmd === 0x15 && i === 1) {
         this.depthHeader = Array.from(frame.slice(0, 8));
+        if (this.depthConfigEchoOnly && (frame[1] !== 0x13 || length !== 0)) {
+          frame.fill(0, 8);
+          view.setUint16(4, 0x4004, true);
+          view.setUint16(2, sum());
+          const response = new Event("inputreport");
+          response.reportId = id;
+          response.data = new DataView(frame.buffer, 1);
+          queueMicrotask(() => this.dispatchEvent(response));
+          return;
+        }
         payload = this.shortDepth ? [0, 25, 0] : [0, 0, 0xe2, 4, 0, 0];
       } else if (cmd === 2 && this.analog && !length) {
         payload = new Uint8Array(42);

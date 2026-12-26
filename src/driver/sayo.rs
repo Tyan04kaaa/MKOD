@@ -103,7 +103,7 @@ impl<T: Transport> Sayo<T> {
     ) -> Result<Vec<u8>> {
         let address = Address::new(self.board.usage_page, command, index);
         let (echo, data): (u8, &[u8]) = match command {
-            0x15 if index == 1 => (0x12, &[0]),
+            0x15 if index == 1 => (0x13, &[]),
             0 | 2 | 3 | 16 | 17 | 20 | 28 => (0x13, &[]),
             _ => return Err(UNSUPPORTED.into()), // in particular, never repeat Save
         };
