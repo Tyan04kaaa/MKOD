@@ -1,6 +1,6 @@
-import { keyboardMesh, boardLayout, positions } from "./geometry.js?v=91fe3e77d3f3";
-import { encodeGLB } from "./glb.js?v=91fe3e77d3f3";
-import { drawModel } from "./art.js?v=91fe3e77d3f3";
+import { keyboardMesh, boardLayout, positions } from "./geometry.js?v=71e59a3ba589";
+import { encodeGLB } from "./glb.js?v=71e59a3ba589";
+import { drawModel } from "./art.js?v=71e59a3ba589";
 
 // Redraw only on interaction. Project the legends from the same camera as
 // the mesh so the downloaded model remains independent of UI language.
