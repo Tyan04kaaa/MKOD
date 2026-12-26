@@ -425,6 +425,9 @@ impl<T: Transport> SparkLink<T> {
                 slot,
                 data,
             } => return self.set_slot(profile, slot, data).await,
+            Command::ActiveProfile => {
+                return Ok(json!({"profile": self.active().await?}));
+            }
             Command::Read => {
                 self.state = None;
             }

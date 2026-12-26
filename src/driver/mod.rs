@@ -111,6 +111,7 @@ pub struct Options {
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Command {
     Read,
+    ActiveProfile,
     Depth,
     Rate {
         hz: u16,

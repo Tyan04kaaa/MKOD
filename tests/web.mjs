@@ -265,6 +265,10 @@ for (const config of catalog.slice(0, 2)) {
   assert.equal(device.commits.includes(1), true);
   assert.equal(device.commits.includes(4), true);
   assert.equal(device.commits.includes(5), true);
+  assert.deepEqual(await bridge.run({ op: "activeProfile" }), { profile: 0 });
+  device.switchProfile(1);
+  assert.deepEqual(await bridge.run({ op: "activeProfile" }), { profile: 1 });
+  assert.equal((await bridge.run({ op: "read" })).profile, 1);
   const other = await bridge.run({ op: "switch", profile: 2 });
   assert.equal(other.profile, 2);
   assert.deepEqual(other.rates, [8000, 4000, 2000, 1000, 500, 250]);
@@ -350,6 +354,18 @@ for (const [usagePage, usage] of [
 }
 // Reproduce the browser connection failure directly after the WebHID picker.
 for (const usagePage of [0xff11, 0xff12]) {
+  const shortAck = hid.create(catalog[2], {
+    analog: 20,
+    shortDepthAckOnce: true,
+    collections: [{ usagePage, usage: usagePage === 0xff11 ? 1 : 2 }],
+  });
+  hid.requestDevice = async () => [shortAck];
+  const recovered = await bridge.connect();
+  assert.equal(recovered.pad.analog, 20);
+  assert.equal(recovered.pad.readOnly, false);
+  assert.deepEqual(shortAck.writes, []);
+  await bridge.disconnect();
+
   const device = hid.create(catalog[2], {
     analog: 20,
     depthConfigEchoOnly: true,

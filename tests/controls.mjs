@@ -100,26 +100,44 @@ try {
     }),
     [[143, 93, 255, 255], [255, 214, 105, 255], 0, 255],
   );
-  await slot(1);
   await click("nav [data-tab=custom]");
-  await click(".key");
+  await click("#clearSel");
+  await click('[data-layer="1"]');
+  await click('.key[data-index="2"]'); // SU66 Max: Fn + 2 is assigned on Fn1 layer.
   await click('[data-pick-code="61958"]'); // P2 (0xf206), saved in the keyboard keymap.
   await saved();
-  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[0][0]), 0xf206);
-  await slot(0);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[1][2]), 0xf206);
   await slot(1);
-  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[0][0]), 0xf206);
+  await click("nav [data-tab=custom]");
+  await click("#clearSel");
+  await click('[data-layer="1"]');
+  await click('.key[data-index="1"]'); // Fn + 1 switches back from profile 2.
+  await click('[data-pick-code="61957"]'); // P1 (0xf205), the reciprocal shortcut.
+  await saved();
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[1][1]), 0xf205);
+  await page.evaluate(() => navigator.hid.devices[0].switchProfile(0));
+  await page.waitForFunction(
+    () => document.querySelector("#profile span:nth-child(2)")?.textContent === "Профиль 1",
+  );
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].lower[110][2]), 105);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[1][2]), 0xf206);
+  await page.evaluate(() => navigator.hid.devices[0].switchProfile(1));
+  await page.waitForFunction(
+    () => document.querySelector("#profile span:nth-child(2)")?.textContent === "Профиль 2",
+  );
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[1][1]), 0xf205);
   await click("nav [data-tab=light]");
   await click('[data-ink="#ffffff"]');
   await click(dot(2, "lower"));
   await saved();
-  await slot(0);
+  await page.evaluate(() => navigator.hid.devices[0].switchProfile(0));
+  await page.waitForFunction(
+    () => document.querySelector("#profile span:nth-child(2)")?.textContent === "Профиль 1",
+  );
   await click("nav [data-tab=light]");
   assert.equal(await page.getAttribute(dot(2, "lower"), "data-ink-value"), "#69d6ff");
-  assert.equal(await page.evaluate(() => navigator.hid.devices[0].lower[110][2]), 255);
-  await saved();
   assert.equal(await page.evaluate(() => navigator.hid.devices[0].lower[110][2]), 105);
-  console.log("Scene selection & GLB, 5 space LEDs, dual RGB, strip and profile restore passed");
+  console.log("Scene, GLB, dual RGB, per-profile LEDs, and keyboard profile shortcuts passed");
   await go(4);
   await click("nav [data-tab=light]");
   await click('[data-bank-mode="2"]');

@@ -347,6 +347,11 @@ fn read_sensors_and_profiles() {
         assert_eq!(values[w], 1291);
         assert_eq!(values.as_array().unwrap().len(), count);
         assert!(writes(&dev).is_empty());
+        assert_eq!(run(&mut s, json!({"op":"activeProfile"})).unwrap()["profile"], 1);
+        dev.0.borrow_mut().profile = 2;
+        assert_eq!(run(&mut s, json!({"op":"activeProfile"})).unwrap()["profile"], 2);
+        assert!(writes(&dev).is_empty());
+        dev.0.borrow_mut().profile = 1;
         let next = run(&mut s, json!({"op":"switch","profile":3})).unwrap();
         assert_eq!(next["profile"], 3);
         assert_eq!(writes(&dev).len(), 1);

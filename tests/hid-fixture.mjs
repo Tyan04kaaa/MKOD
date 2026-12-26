@@ -75,6 +75,12 @@ export function installHid({ catalog = [], initial = [] } = {}) {
     async close() {
       this.opened = false;
     }
+    switchProfile(profile) {
+      this.profile = profile;
+      this.layers = this.layerProfiles[profile];
+      this.leds = this.ledProfiles[profile];
+      this.lower = this.lowerProfiles[profile];
+    }
     sayo(id, packet) {
       const large = this.dualReports ? id === 0x22 : this.collections[0].usagePage === 0xff12;
       if (!this.opened || id !== (large ? 0x22 : 0x21) || packet.length !== (large ? 1023 : 63))
@@ -103,6 +109,17 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         if (this.emptyInfo) payload = [];
       } else if (cmd === 0x15 && i === 1) {
         this.depthHeader = Array.from(frame.slice(0, 8));
+        if (this.shortDepthAckOnce) {
+          this.shortDepthAckOnce = false;
+          frame.fill(0, 8);
+          view.setUint16(4, 0x4004, true);
+          view.setUint16(2, sum());
+          const response = new Event("inputreport");
+          response.reportId = id;
+          response.data = new DataView(frame.buffer, 1);
+          queueMicrotask(() => this.dispatchEvent(response));
+          return;
+        }
         if (this.depthConfigEchoOnly && (frame[1] !== 0x13 || length !== 0)) {
           frame.fill(0, 8);
           view.setUint16(4, 0x4004, true);
@@ -181,10 +198,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           break;
         case 0x0203:
           if (x === 2) {
-            this.profile = y;
-            this.leds = this.ledProfiles[y];
-            this.lower = this.lowerProfiles[y];
-            this.layers = this.layerProfiles[y];
+            this.switchProfile(y);
           }
           if (x === 1) a[3] = this.profile;
           if (x === 0) a[3] = this.profileCount;

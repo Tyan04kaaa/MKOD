@@ -105,7 +105,8 @@ let catalog,
   draft,
   online = false,
   busy = false,
-  locked = false;
+  locked = false,
+  profileWatcher = false;
 let devices = [],
   scanning = false,
   rescan = false,
@@ -1984,7 +1985,7 @@ function tools() {
       .join("")}</div><div class="spacer"></div><span class="tool-note">${
       linux
         ? "Локальный слой Linux — хранится в MKOD, запись в клавиатуру отдельной кнопкой"
-        : "Слой " + layerNames[customLayer] + " · выбрано: " + selection.size
+        : "Слой " + layerNames[customLayer] + " · выбрано: " + selection.size + " · P1–P4 переключают профиль; назначение в Fn1 работает как Fn + выбранная клавиша"
     }</span><button id="clearSel" class="plain" ${selection.size ? "" : "disabled"}>Снять выбор</button>`;
     all(".layer-btn").forEach(
       (b) =>
@@ -3414,6 +3415,37 @@ function showDepth(values) {
   if ($("#gauge"))
     $("#gauge").style.width = Math.min(100, (depth * 100) / measured[index].range) + "%";
 }
+async function watchHardwareProfile() {
+  if (
+    profileWatcher ||
+    !isHardware() ||
+    isSayo() ||
+    busy ||
+    calBusy ||
+    calRunning ||
+    document.hidden ||
+    $("#modal").open ||
+    !saved?.profiles?.length
+  )
+    return;
+  profileWatcher = true;
+  try {
+    const active = await bridge.run({ op: "activeProfile" });
+    if (active.profile === saved.profile) return;
+    // P1–P4 switch slots inside the keyboard. Preserve any draft from the
+    // previous slot locally, then read the actual newly selected firmware slot.
+    remember(draft, true);
+    const state = await bridge.run({ op: "read" });
+    if (modelId(state.board) !== modelId(saved.board)) return;
+    await readTuning(state);
+    load(state, true);
+    notify(`Клавиатура переключила профиль: ${state.profiles[state.profile]}`);
+  } catch (e) {
+    if (isHardware()) lost(errorText(e));
+  } finally {
+    profileWatcher = false;
+  }
+}
 async function monitor() {
   const token = ++capture;
   while (
@@ -3629,6 +3661,7 @@ async function start() {
     setInterval(() => {
       if (!document.hidden && !busy && !scanning) scanDevices();
     }, 2500);
+  setInterval(watchHardwareProfile, 750);
 }
 start().catch((e) => {
   $("#loading").hidden = false;

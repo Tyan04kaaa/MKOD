@@ -482,6 +482,7 @@ impl<T: Transport> Sayo<T> {
 
     pub async fn execute(&mut self, command: Command) -> Result<Value> {
         match command {
+            Command::ActiveProfile => return Ok(json!({"profile": 0})),
             Command::Read => self.state = None,
             Command::Depth => {
                 let view = &self.state.as_ref().ok_or(STALE)?.view;
