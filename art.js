@@ -1,5 +1,5 @@
-import { switchMesh } from "./geometry.js?v=cec1cd4ecae2";
-import { switches, fallback } from "./switches.js?v=cec1cd4ecae2";
+import { switchMesh } from "./geometry.js?v=91fe3e77d3f3";
+import { switches, fallback } from "./switches.js?v=91fe3e77d3f3";
 
 // One drawing context for the whole hub. Each card retains a single frame.
 // No animation loop runs while the viewer is at rest.

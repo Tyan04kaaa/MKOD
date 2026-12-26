@@ -5,14 +5,14 @@ import {
   positions,
   diodeMarkup,
   stripMarkup,
-} from "./boards.js?v=cec1cd4ecae2";
-import { macroEditor, packProfile, unpackProfile } from "./library.js?v=cec1cd4ecae2";
-import * as bridge from "./bridge.js?v=cec1cd4ecae2";
-import { icon } from "./icons.js?v=cec1cd4ecae2";
-import { encodeGLB, modelFileName } from "./glb.js?v=cec1cd4ecae2";
-import { switchArt } from "./art.js?v=cec1cd4ecae2";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=cec1cd4ecae2";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=cec1cd4ecae2";
+} from "./boards.js?v=91fe3e77d3f3";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=91fe3e77d3f3";
+import * as bridge from "./bridge.js?v=91fe3e77d3f3";
+import { icon } from "./icons.js?v=91fe3e77d3f3";
+import { encodeGLB, modelFileName } from "./glb.js?v=91fe3e77d3f3";
+import { switchArt } from "./art.js?v=91fe3e77d3f3";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=91fe3e77d3f3";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=91fe3e77d3f3";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -188,7 +188,9 @@ async function selectSlot(profile) {
   if (!online) return useDemo(draft.board, profile);
   const old = structuredClone(saved);
   await readTuning(old);
-  remember(old, false);
+  // Keep an up-to-date local mirror for offline restore; the device is still
+  // the source of truth for hardware profile data.
+  remember(old, true);
   const state = await bridge.run(isSayo() ? { op: "read" } : { op: "switch", profile });
   if (state.pad) state.profile = profile;
   await readTuning(state);
