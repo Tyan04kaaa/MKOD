@@ -86,9 +86,11 @@ struct Memory {
     codes: BTreeMap<(u8, u8), u16>,
     layers: BTreeMap<(u8, u8, u8), u16>,
     advanced: BTreeMap<(u8, u8), Frame>,
-    leds: Vec<[u8; 4]>,
     palette: Frame,
-    light: Frame,
+    led_profiles: Vec<Vec<[u8; 4]>>,
+    light_profiles: Vec<Frame>,
+    led_profile_stage: Vec<(u8, Vec<[u8; 4]>)>,
+    light_profile_stage: Vec<(u8, Frame)>,
     calibrating: bool,
     sent: Vec<Frame>,
     ignore_write: bool,
@@ -136,9 +138,11 @@ fn fixture(board: Board) -> (Session<Stub>, Stub) {
             .iter()
             .map(|k| ((k.row, k.col), [0; 64]))
             .collect(),
-        leds: vec![[255, 255, 255, 0]; 126],
         palette: [0x2b; 64],
-        light,
+        led_profiles: vec![vec![[255,255,255,0];126];4],
+        light_profiles: vec![light;4],
+        led_profile_stage: vec![],
+        light_profile_stage: vec![],
         calibrating: false,
         sent: vec![],
         ignore_write: false,
@@ -171,6 +175,12 @@ impl Transport for Stub {
             [2, 3, 0, ..] => a[3] = 4,
             [2, 3, 1, ..] => a[3] = dev.profile,
             [2, 3, 2, p, ..] => dev.profile = p,
+            [2, 2, 3, ..] => {
+                let leds = std::mem::take(&mut dev.led_profile_stage);
+                for (profile, data) in leds { dev.led_profiles[profile as usize] = data; }
+                let lights = std::mem::take(&mut dev.light_profile_stage);
+                for (profile, data) in lights { dev.light_profiles[profile as usize] = data; }
+            },
             [2, 3, 3, p, ..] => {
                 let name = dev.profiles.get(p as usize).cloned().unwrap_or_default();
                 a[4..36].fill(0);
@@ -248,23 +258,29 @@ impl Transport for Stub {
                     }
                 }
             }
-            [5, 1, 0, 0, ..] => a[4..].copy_from_slice(&dev.light[4..]),
+            [5, 1, 0, 0, ..] => {
+                let light = dev.light_profile_stage.iter().find(|(p, _)| *p == dev.profile).map_or(&dev.light_profiles[dev.profile as usize], |(_, light)| light);
+                a[4..].copy_from_slice(&light[4..]);
+            }
             [5, 1, 0, 1, ..] => a[4..].copy_from_slice(&dev.palette[4..]),
-            [5, 2, 0, 0, ..] => dev.light = a,
+            [5, 2, 0, 0, ..] => { let profile = dev.profile; dev.light_profile_stage.push((profile, a)); },
             [5, 2, 0, 1, ..] => dev.palette = a,
             [5, 3, 0, page, ..] => {
                 a[4..].fill(0);
                 for i in 0..15 {
                     let idx = page as usize * 15 + i;
-                    if let Some(rec) = dev.leds.get(idx) {
+                    let staged = dev.led_profile_stage.iter().find(|(p, _)| *p == dev.profile).map(|(_, leds)| leds);
+                    if let Some(rec) = staged.unwrap_or(&dev.led_profiles[dev.profile as usize]).get(idx) {
                         a[4 + i * 4..8 + i * 4].copy_from_slice(rec);
                     }
                 }
             }
             [5, 4, 0, page, ..] => {
+                let profile = dev.profile;
+                if !dev.led_profile_stage.iter().any(|(p,_)| *p == profile) { let copy=dev.led_profiles[profile as usize].clone(); dev.led_profile_stage.push((profile,copy)); }
                 for i in 0..15 {
                     let idx = page as usize * 15 + i;
-                    if let Some(slot) = dev.leds.get_mut(idx) {
+                    if let Some(slot) = dev.led_profile_stage.iter_mut().find(|(p,_)| *p == profile).and_then(|(_,v)| v.get_mut(idx)) {
                         slot.copy_from_slice(&q[4 + i * 4..8 + i * 4]);
                     }
                 }

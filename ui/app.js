@@ -188,7 +188,9 @@ async function selectSlot(profile) {
   if (!online) return useDemo(draft.board, profile);
   const old = structuredClone(saved);
   await readTuning(old);
-  remember(old, false);
+  // Keep an up-to-date local mirror for offline restore; the device is still
+  // the source of truth for hardware profile data.
+  remember(old, true);
   const state = await bridge.run(isSayo() ? { op: "read" } : { op: "switch", profile });
   if (state.pad) state.profile = profile;
   await readTuning(state);

@@ -44,10 +44,17 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       this.profileCount = 4;
       this.profiles = Array.from({ length: 4 }, (_, i) => `Профиль ${i + 1}`);
       this.systemMode = 0;
-      this.layers = Array.from({ length: 4 }, () => model.keys.map((key) => key.code));
+      this.layerProfiles = Array.from({ length: 4 }, () =>
+        Array.from({ length: 4 }, () => model.keys.map((key) => key.code)),
+      );
+      this.layers = this.layerProfiles[0];
       this.advanced = new Map();
-      this.leds = Array.from({ length: 126 }, () => [255, 255, 255, 0]);
-      this.lower = this.leds.map((v) => v.slice());
+      this.ledProfiles = Array.from({ length: 4 }, () =>
+        Array.from({ length: 126 }, () => [255, 255, 255, 0]),
+      );
+      this.lowerProfiles = this.ledProfiles.map((profile) => profile.map((v) => v.slice()));
+      this.leds = this.ledProfiles[0];
+      this.lower = this.lowerProfiles[0];
       this.calibrating = false;
       this.travel = new Map();
       this.commits = [];
@@ -173,7 +180,12 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           a[3] = 3;
           break;
         case 0x0203:
-          if (x === 2) this.profile = y;
+          if (x === 2) {
+            this.profile = y;
+            this.leds = this.ledProfiles[y];
+            this.lower = this.lowerProfiles[y];
+            this.layers = this.layerProfiles[y];
+          }
           if (x === 1) a[3] = this.profile;
           if (x === 0) a[3] = this.profileCount;
           if (x === 3) {

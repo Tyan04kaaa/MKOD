@@ -101,6 +101,14 @@ try {
     [[143, 93, 255, 255], [255, 214, 105, 255], 0, 255],
   );
   await slot(1);
+  await click("nav [data-tab=custom]");
+  await click(".key");
+  await click('[data-pick-code="61958"]'); // P2 (0xf206), saved in the keyboard keymap.
+  await saved();
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[0][0]), 0xf206);
+  await slot(0);
+  await slot(1);
+  assert.equal(await page.evaluate(() => navigator.hid.devices[0].layers[0][0]), 0xf206);
   await click("nav [data-tab=light]");
   await click('[data-ink="#ffffff"]');
   await click(dot(2, "lower"));

@@ -1103,7 +1103,8 @@ fn plan(
         }
         if change.code != key.code {
             used_codes.insert((0, idx));
-            if !matches!(change.code, 4..=82 | 224..=231)
+            if !matches!(change.code, 4..=0xa4 | 224..=231 | 0xf100..=0xf103 | 0xf201..=0xf209)
+                || change.code == 0xf101
                 || key.pos.original == 0xf101
                 || key.code == 0xf101
             {
@@ -1127,7 +1128,8 @@ fn plan(
             .iter()
             .position(|k| (k.pos.row, k.pos.col) == (change.row, change.col))
             .ok_or(INVALID)?;
-        if !used_codes.insert((change.layer, idx)) || change.code == 0xf200 {
+        if !used_codes.insert((change.layer, idx))
+            || !(change.code == 0 || change.code == 1 || matches!(change.code, 4..=0xa4 | 224..=231 | 0xf100..=0xf103 | 0xf201..=0xf209 | 0xf300..=0xf318 | 0xf500..=0xf50f)) {
             return Err(INVALID.into());
         }
         let current = view
