@@ -5,14 +5,14 @@ import {
   positions,
   diodeMarkup,
   stripMarkup,
-} from "./boards.js?v=0adaa0d6bffb";
-import { macroEditor, packProfile, unpackProfile } from "./library.js?v=0adaa0d6bffb";
-import * as bridge from "./bridge.js?v=0adaa0d6bffb";
-import { icon } from "./icons.js?v=0adaa0d6bffb";
-import { encodeGLB, modelFileName } from "./glb.js?v=0adaa0d6bffb";
-import { switchArt } from "./art.js?v=0adaa0d6bffb";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=0adaa0d6bffb";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=0adaa0d6bffb";
+} from "./boards.js?v=cec1cd4ecae2";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=cec1cd4ecae2";
+import * as bridge from "./bridge.js?v=cec1cd4ecae2";
+import { icon } from "./icons.js?v=cec1cd4ecae2";
+import { encodeGLB, modelFileName } from "./glb.js?v=cec1cd4ecae2";
+import { switchArt } from "./art.js?v=cec1cd4ecae2";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=cec1cd4ecae2";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=cec1cd4ecae2";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -267,7 +267,7 @@ function lost(message) {
 function showDiagnostic(text) {
   const box = $("#diagnostic");
   if (!box) return;
-  const version = $(".entry-bottom span:last-child").textContent;
+  const version = $(".entry-bottom > span:last-child").textContent;
   const report = `${version} · ${bridge.desktop ? "HID" : "WebHID"}\n${text}`;
   box.textContent = report;
   const copy = $("#copyDiagnostic");

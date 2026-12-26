@@ -1,4 +1,4 @@
-import { switchMesh } from "./geometry.js?v=0adaa0d6bffb";
+import { switchMesh } from "./geometry.js?v=cec1cd4ecae2";
 
 export function modelFileName(sw) {
   return (sw.brand + " " + sw.name).replace(/[^\p{L}\p{N}+.\-]+/gu, "-") + ".glb";
