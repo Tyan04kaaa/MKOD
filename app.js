@@ -5,14 +5,14 @@ import {
   positions,
   diodeMarkup,
   stripMarkup,
-} from "./boards.js?v=eed8bfd707dc";
-import { macroEditor, packProfile, unpackProfile } from "./library.js?v=eed8bfd707dc";
-import * as bridge from "./bridge.js?v=eed8bfd707dc";
-import { icon } from "./icons.js?v=eed8bfd707dc";
-import { encodeGLB, modelFileName } from "./glb.js?v=eed8bfd707dc";
-import { switchArt } from "./art.js?v=eed8bfd707dc";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=eed8bfd707dc";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=eed8bfd707dc";
+} from "./boards.js?v=0adaa0d6bffb";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=0adaa0d6bffb";
+import * as bridge from "./bridge.js?v=0adaa0d6bffb";
+import { icon } from "./icons.js?v=0adaa0d6bffb";
+import { encodeGLB, modelFileName } from "./glb.js?v=0adaa0d6bffb";
+import { switchArt } from "./art.js?v=0adaa0d6bffb";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=0adaa0d6bffb";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=0adaa0d6bffb";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -262,6 +262,29 @@ function lost(message) {
   notify(message, true);
 }
 
+// Include only the transport, version and the driver's bounded protocol error.
+// Never collect serial numbers, USB payloads, bindings or keypress history.
+function showDiagnostic(text) {
+  const box = $("#diagnostic");
+  if (!box) return;
+  const version = $(".entry-bottom span:last-child").textContent;
+  const report = `${version} · ${bridge.desktop ? "HID" : "WebHID"}\n${text}`;
+  box.textContent = report;
+  const copy = $("#copyDiagnostic");
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(report);
+      copy.textContent = "Скопировано";
+    } catch {
+      const selection = window.getSelection();
+      selection.selectAllChildren(box);
+      copy.textContent = "Выделено · нажмите Ctrl+C";
+    }
+  };
+}
+const diagnostic = '<p id="diagnostic" dir="ltr"></p>';
+const copyDiagnostic = '<button type="button" id="copyDiagnostic">Скопировать диагностику</button>';
+
 async function working(fn, mayWrite = false) {
   if (busy) return;
   capture++;
@@ -306,14 +329,17 @@ async function working(fn, mayWrite = false) {
       : mayWrite
         ? "Часть настроек могла измениться. Перечитайте профиль перед продолжением."
         : "";
+    const hasDiagnostic = text.includes("O3C ·");
     dialog(
       mayWrite
         ? "Запись не подтверждена"
         : recovered
           ? "Ошибка команды"
           : "Не удалось подключиться",
-      `<p>${escapeHtml(text)}</p><p>${detail}</p><div class="dialog-buttons"><button id="dismiss">Закрыть</button></div>`,
+      `${hasDiagnostic ? diagnostic : "<p>" + escapeHtml(text) + "</p>"}<p>${detail || (hasDiagnostic ? "Закройте другие вкладки с настройками SayoDevice и повторите подключение." : "")}</p>
+      <div class="dialog-buttons">${hasDiagnostic ? copyDiagnostic : ""}<button id="dismiss">Закрыть</button></div>`,
     );
+    if (hasDiagnostic) showDiagnostic(text);
     $("#dismiss").onclick = close;
   } finally {
     busy = false;
@@ -482,10 +508,7 @@ function connectDevice(choice) {
       load(data, true);
       $("#toast").hidden = true;
       if (data.pad?.readOnly)
-        notify(
-          "O3C · код " + hex(data.pad.model) + ". USB и раскладка совпали, доступно только чтение.",
-          true,
-        );
+        notify("O3C · только чтение. Причина и диагностика доступны в разделе «Устройство».", true);
       rescan = true;
     }),
   );
@@ -755,7 +778,7 @@ function padSettings() {
     `<p>Модель ${hex(model)} · ${online ? "v" + draft.firmware : "Демо"} · ${analog ? "Analog Key " + (analog === 20 ? "v1" : "v2") : "Базовые назначения"}</p>
     ${performanceNote()}
     ${cpu && adc.some(Boolean) ? `<p>Частоты АЦП · ${adc.map((a) => (a / 1e6).toLocaleString("ru") + " МГц").join(" / ")}</p>` : ""}
-    ${readOnly ? "<p>Код модели не подтверждён. Запись заблокирована.</p>" : ""}
+    ${readOnly ? "<p>Запись заблокирована. Доступны только считанные параметры.</p>" + diagnostic : ""}
     <form id="padForm"><div class="preset-fields">${controls
       .map(
         ([key, name]) => `<label>${name}
@@ -768,10 +791,12 @@ function padSettings() {
       .join("")}</div>
     <p class="tool-note">${controls.length ? "Значения приведены в единицах прошивки. Доступные пределы считываются с устройства." : "Эта ревизия не сообщила доступные параметры устройства."}</p>
     <div class="dialog-buttons">
+    ${readOnly ? copyDiagnostic : ""}
     ${!readOnly && (draft.rates.length || limits?.pressDelay || limits?.releaseDelay) ? '<button type="button" id="padFast">Минимальная задержка</button>' : ""}
     ${!readOnly && controls.length ? '<button class="primary" type="submit">В редактор</button>' : ""}
     </div></form>`,
   );
+  if (readOnly) showDiagnostic(draft.pad.connectionIssue);
   const form = $("#padForm");
   form.onsubmit = (e) => {
     e.preventDefault();
@@ -3544,7 +3569,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.7.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.7.1 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;
