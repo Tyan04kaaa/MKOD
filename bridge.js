@@ -45,7 +45,7 @@ export async function init(onLost, onChange = () => {}) {
     );
     models = await native({ op: "catalog" });
   } else {
-    wasm = await import("./mkod.js?v=cbcb6660aa28");
+    wasm = await import("./mkod.js?v=f94f9fd6bfd2");
     await wasm.default();
     models = JSON.parse(wasm.catalog());
     navigator.hid?.addEventListener("connect", ({ device }) => {
@@ -84,6 +84,18 @@ export const list = () =>
       .sort((a, b) => a.id - b.id);
   });
 
+// A delayed read from another row/page may share the command prefix.
+// Wait for the addressed response while keeping the original timeout.
+function sparkReply(message, bytes) {
+  const op = message[0] * 256 + message[1];
+  const length = [0x0301, 0x0303, 0x0401, 0x0403, 0x0501, 0x0503, 0x0601, 0x0703].includes(op)
+    ? 4
+    : op === 0x0701
+      ? 3
+      : 2;
+  for (let i = 0; i < length; i++) if (bytes[i] !== message[i]) return false;
+  return true;
+}
 function exchange(device, id, message) {
   return new Promise((resolve, reject) => {
     const end = () => {
@@ -96,7 +108,7 @@ function exchange(device, id, message) {
       const bytes = new Uint8Array(buffer, byteOffset, byteLength);
       if (
         id === 0
-          ? bytes[0] !== message[0] || bytes[1] !== message[1]
+          ? !sparkReply(message, bytes)
           : bytes[0] !== message[0] || bytes[5] !== message[5] || bytes[6] !== message[6]
       )
         return;

@@ -1,9 +1,10 @@
-import * as bridge from "./bridge.js?v=cbcb6660aa28";
-import { icon } from "./icons.js?v=cbcb6660aa28";
-import { encodeGLB, modelFileName } from "./glb.js?v=cbcb6660aa28";
-import { switchArt } from "./art.js?v=cbcb6660aa28";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=cbcb6660aa28";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=cbcb6660aa28";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=f94f9fd6bfd2";
+import * as bridge from "./bridge.js?v=f94f9fd6bfd2";
+import { icon } from "./icons.js?v=f94f9fd6bfd2";
+import { encodeGLB, modelFileName } from "./glb.js?v=f94f9fd6bfd2";
+import { switchArt } from "./art.js?v=f94f9fd6bfd2";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=f94f9fd6bfd2";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=f94f9fd6bfd2";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -124,9 +125,8 @@ let tab = "travel",
   calPeaks = null,
   calLoading = false,
   sessionId = 0;
-const rangeFor = (k) => (online ? Math.min(k.range, k.hwRange ?? k.range) : k.range);
+const rangeFor = (k) => k.range;
 const selected = () => [...selection].map((i) => draft.keys[i]);
-const dirtyKeys = () => draft.keys.filter((k, i) => !equal(k, saved.keys[i]));
 const changed = () => !!draft && !equal(draft, saved);
 const isHardware = () => online && !locked;
 // IDs identify an attachment. The model fingerprint namespaces saved demos
@@ -210,12 +210,47 @@ async function working(fn, mayWrite = false) {
   try {
     await fn();
   } catch (e) {
-    if (online && e?.name !== "NotFoundError") locked = true;
     const text = errorText(e);
+    let recovered = false;
+    if (online && !locked && e?.name !== "NotFoundError") {
+      try {
+        const state = await bridge.run({ op: "read" });
+        if (modelId(state.board) !== modelId(saved.board) || locked) throw Error();
+        const before = saved,
+          pending = draft;
+        load(state, true, true);
+        recovered = true;
+        // Keep failed strokes only for LEDs still in their original state.
+        // Never automatically resend a command or overwrite a concurrent edit.
+        if (mayWrite && state.profile === before.profile) {
+          for (const area of [null, "strip"]) {
+            const zone = (s) => (area ? s[area] : s);
+            zone(draft)?.leds?.forEach((led, i) => {
+              const wanted = zone(pending)?.leds?.[i];
+              if (wanted && equal(led, zone(before)?.leds?.[i]) && !equal(led, wanted))
+                zone(draft).leds[i] = structuredClone(wanted);
+            });
+          }
+          if (changed()) render();
+        }
+      } catch {
+        locked = true;
+      }
+    }
     if (!draft) feedback("Проверьте подключение и повторите попытку.");
+    const detail = recovered
+      ? "Связь есть. Профиль перечитан с клавиатуры." +
+        (changed() ? " Неприменённые цвета остались в редакторе." : "")
+      : mayWrite
+        ? "Часть настроек могла измениться. Перечитайте профиль перед продолжением."
+        : "";
     dialog(
-      mayWrite ? "Запись не подтверждена" : "Не удалось подключиться",
-      `<p>${escapeHtml(text)}</p>${mayWrite ? "<p>Часть настроек могла измениться. Перечитайте профиль перед продолжением.</p>" : ""}<div class="dialog-buttons"><button id="dismiss">Закрыть</button></div>`,
+      mayWrite
+        ? "Запись не подтверждена"
+        : recovered
+          ? "Ошибка команды"
+          : "Не удалось подключиться",
+      `<p>${escapeHtml(text)}</p><p>${detail}</p><div class="dialog-buttons"><button id="dismiss">Закрыть</button></div>`,
     );
     $("#dismiss").onclick = close;
   } finally {
@@ -228,7 +263,8 @@ async function working(fn, mayWrite = false) {
   }
 }
 function load(state, real, keepSelection = false, source = null) {
-  for (const k of state.keys) k.hwRange ??= k.range;
+  resetBrush();
+  if (!keepSelection || !state.strip) lightArea = 0;
   if (real) restorePresets(state, source);
   $("#entry").hidden = true;
   $("#editor").hidden = false;
@@ -314,6 +350,20 @@ function useDemo(board, profile = 0) {
         data.profiles.every((n) => typeof n === "string")
       )
         state.profiles = [...data.profiles];
+      if (
+        state.strip &&
+        data.strip &&
+        data.strip.effects === state.strip.effects &&
+        values(data.strip.light, state.strip.light) &&
+        data.strip.light.slot < 8 &&
+        data.strip.palette.length === 8 &&
+        data.strip.palette.every((c) => c.length === 3 && c.every(byte)) &&
+        data.strip.leds.length === state.strip.leds.length &&
+        data.strip.leds.every(
+          (l) => l && byte(l.r) && byte(l.g) && byte(l.b) && typeof l.custom === "boolean",
+        )
+      )
+        state.strip = data.strip;
       state.palette = data.palette;
       state.light = data.light;
       if (state.rates.includes(data.hz)) state.hz = data.hz;
@@ -572,6 +622,149 @@ async function scanDevices() {
     if (rescan && !busy && !document.hidden) scanDevices();
   }
 }
+function exportProfile() {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(
+    new Blob([JSON.stringify(packProfile(draft), null, 2)], { type: "application/json" }),
+  );
+  a.download = `MKOD-${draft.board.model.replace(/[^a-z0-9_-]+/gi, "-")}-${draft.profile + 1}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function importProfile(file) {
+  if (!file) return;
+  const token = sessionId;
+  try {
+    if (file.size > 512 * 1024) throw Error("Файл слишком большой.");
+    const raw = JSON.parse(await file.text());
+    if (token !== sessionId || locked || !$("#modal").open) return;
+    const next = unpackProfile(raw, saved, byId, KEYCODE_GROUPS);
+    const num = next.keys.filter((k, i) => !equal(k, saved.keys[i])).length;
+    const changes = next.layers.reduce(
+      (n, l, j) => n + l.filter((v, i) => v !== saved.layers[j][i]).length,
+      0,
+    );
+    const colors = ["leds", "palette", "light", "strip"].some((k) => !equal(next[k], saved[k]));
+    confirmAction(
+      "Загрузить профиль в редактор?",
+      `${draft.board.name} · Изменено клавиш ${num}, назначений ${changes}${colors ? ", включая изменения подсветки" : ""}. ${changed() ? "Несохранённые правки будут заменены. " : ""}Проверьте назначения и модели свитчей перед сохранением.`,
+      "Загрузить",
+      () => {
+        if (token !== sessionId || locked) return;
+        draft = next;
+        resetBrush();
+        tab = isSayo() ? "custom" : "travel";
+        selection = new Set(draft.keys.map((_, i) => i));
+        render();
+        notify(changed() ? "Профиль открыт для проверки" : "Профиль совпадает с текущим");
+      },
+    );
+  } catch (e) {
+    if (token === sessionId && $("#fileError"))
+      setText(
+        "#fileError",
+        e instanceof TypeError || e instanceof SyntaxError
+          ? "Некорректный файл профиля MKOD."
+          : errorText(e),
+      );
+  }
+}
+
+function openOptions() {
+  const store = "mkod.options." + modelId(draft.board);
+  working(async () => {
+    const before = online
+      ? await bridge.run({ op: "optionsRead" })
+      : JSON.parse(demoStorage().getItem(store)) || { sleep: 5, shake: true };
+    let shake = before.shake;
+    dialog(
+      "Настройки устройства",
+      `<div class="preset-fields"><label>Сон подсветки, мин<input type="number" min="0" max="120" value="${before.sleep}" id="sleepTime"></label></div>
+      <p class="tool-note">Ноль отключает таймер. Настройка действует на все профили.</p>
+      <label class="option">Фильтр дрожания ${switchButton("shake", shake, "Фильтр дрожания")}</label>
+      <p>Снижает вероятность повторных срабатываний при небольших колебаниях клавиши.</p>
+      <div class="dialog-buttons"><button class="primary" disabled id="optionsSave">${online ? "Записать" : "Сохранить"}</button></div>`,
+    );
+    const sleep = $("#sleepTime"),
+      apply = $("#optionsSave");
+    const changed = () => {
+      apply.disabled =
+        !sleep.value ||
+        !sleep.validity.valid ||
+        (before.sleep === +sleep.value && before.shake === shake);
+    };
+    sleep.oninput = changed;
+    $("#shake").onclick = () => {
+      shake = !shake;
+      $("#shake").setAttribute("aria-checked", shake);
+      changed();
+    };
+    apply.onclick = () => {
+      const next = { sleep: +sleep.value, shake };
+      close();
+      working(async () => {
+        if (online) await bridge.run({ op: "optionsSet", before, next, profile: draft.profile });
+        else demoStorage().setItem(store, JSON.stringify(next));
+        notify(online ? "Настройки записаны и проверены" : "Демонастройки сохранены");
+      }, true);
+    };
+  });
+}
+
+function openMacro(slot = 0) {
+  const store = "mkod.macro." + modelId(draft.board) + "." + draft.profile + "." + slot;
+  working(async () => {
+    const result = online
+      ? await bridge.run({ op: "macroRead", slot })
+      : {
+          slot,
+          count: 16,
+          limit: 944,
+          data: JSON.parse(demoStorage().getItem(store)) || {
+            valid: false,
+            mode: 0,
+            repeat: 1,
+            actions: [],
+          },
+        };
+    const show = (pending = null) =>
+      macroEditor({
+        result,
+        pending,
+        groups: KEYCODE_GROUPS,
+        escapeHtml,
+        keyLabel,
+        dialog,
+        select: openMacro,
+        demo: !online,
+        save: (data) => {
+          const write = () => {
+            close();
+            working(async () => {
+              if (online) await bridge.run({ op: "macroSet", slot, data, profile: draft.profile });
+              else demoStorage().setItem(store, JSON.stringify(data));
+              notify(`M${slot} ${online ? "записан и проверен" : "сохранён в деморежиме"}`);
+            }, true);
+          };
+          if (!online) return write();
+          dialog(
+            `${data.actions.length ? "Записать" : "Очистить"} M${slot}?`,
+            `<p>В слоте останется действий · ${data.actions.length}. Предыдущая последовательность будет заменена. Клавиши с назначением M${slot} будут использовать этот макрос.</p>
+         <div class="dialog-buttons"><button id="no">Назад</button><button class="primary" id="yes">Записать</button></div>`,
+          );
+          $("#no").onclick = () => {
+            show(data);
+          };
+          $("#yes").onclick = write;
+        },
+      });
+    show();
+  });
+}
+
+$("#macroOpen").onclick = () => openMacro();
+$("#optionsOpen").onclick = openOptions;
+
 function chooseProfile() {
   dialog(
     "Профили",
@@ -582,7 +775,11 @@ function chooseProfile() {
             `<button class="option" data-profile="${i}">${icon("layers")}${escapeHtml(name)}<small>${i === draft.profile ? icon("check") : ""}</small></button>`,
         )
         .join("") +
-      `<h3>Название активного профиля</h3><div class="preset-fields"><label>Имя<input id="profileName" maxlength="32" value="${escapeHtml(draft.profiles[draft.profile])}"></label></div><div class="dialog-buttons"><button id="renameProfile" class="primary">${icon("save", 16)}Переименовать</button></div>`,
+      (isSayo()
+        ? ""
+        : `<h3>Название активного профиля</h3><div class="preset-fields"><label>Имя<input id="profileName" maxlength="32" value="${escapeHtml(draft.profiles[draft.profile])}"></label></div><div class="dialog-buttons"><button id="renameProfile" class="primary">${icon("save", 16)}Переименовать</button></div>`) +
+      `<h3>Файл настроек</h3><p class="tool-note">${isSayo() ? "Назначения FN0." : "Свитчи, пороги, слои и подсветка. Макросы, Advanced Key и калибровка не переносятся."}</p>
+      <div class="dialog-buttons"><button id="exportProfile">${icon("file", 16)}Экспорт</button><button id="importProfile">Импорт</button><input hidden type="file" id="profileFile" accept=".json,application/json"></div><p id="fileError" role="alert"></p>`,
   );
   all("[data-profile]").forEach(
     (b) =>
@@ -598,6 +795,10 @@ function chooseProfile() {
         );
       }),
   );
+  $("#exportProfile").onclick = exportProfile;
+  $("#importProfile").onclick = () => $("#profileFile").click();
+  $("#profileFile").onchange = (e) => importProfile(e.target.files[0]);
+  if (!$("#renameProfile")) return;
   $("#renameProfile").onclick = () => {
     const name = $("#profileName").value.trim();
     if (!name || new TextEncoder().encode(name).length > 32)
@@ -649,12 +850,21 @@ function save() {
     return;
   }
   const sayo = draft.board.protocol === "SayoV2";
-  const keys = dirtyKeys()
-    .filter((k) => {
-      const old = saved.keys.find((s) => s.row === k.row && s.col === k.col);
-      return k.code !== old.code || !equal(k.travel, old.travel);
-    })
-    .map(({ row, col, code, travel }) => ({ row, col, code, travel }));
+  const keys = draft.keys.flatMap((k, i) => {
+    const old = saved.keys[i];
+    const sw = k.preset && (k.preset !== old.preset || k.range !== old.range) && byId.get(k.preset);
+    if (!sw && k.code === old.code && equal(k.travel, old.travel)) return [];
+    const { row, col, code, travel } = k;
+    return [
+      {
+        row,
+        col,
+        code,
+        travel,
+        ...(sw ? { preset: { range: sw.travel, curve: sw.axis || 0 } } : {}),
+      },
+    ];
+  });
   const codes = [];
   if (!sayo && Array.isArray(draft.layers) && Array.isArray(saved.layers)) {
     for (let layer = 0; layer < 4; layer++)
@@ -668,7 +878,8 @@ function save() {
   const light = !equal(draft.light, saved.light) ? draft.light : null;
   const palette = !equal(draft.palette, saved.palette) ? draft.palette : null;
   const leds = !sayo && !equal(draft.leds, saved.leds) ? draft.leds : null;
-  if (!keys.length && !codes.length && system === null && !light && !palette && !leds) {
+  const strip = !equal(draft.strip, saved.strip) ? draft.strip : null;
+  if (!keys.length && !codes.length && system === null && !light && !palette && !leds && !strip) {
     rememberPresets(draft, draft);
     saved = structuredClone(draft);
     render();
@@ -678,6 +889,17 @@ function save() {
     keys.length ? "Клавиш: " + keys.length : "",
     codes.length ? "Назначений: " + codes.length : "",
     leds ? "Индивидуальная подсветка" : light || palette ? "Подсветка" : "",
+    strip ? "Боковая подсветка" : "",
+    ...[
+      ...new Set(
+        keys
+          .filter((k) => k.preset)
+          .map(
+            (k) =>
+              `Ход датчика ${mm(k.preset.range)} мм${k.preset.curve ? " и коэффициент магнита" : ""}`,
+          ),
+      ),
+    ],
     system !== null ? "Раскладка системы" : "",
   ].filter(Boolean);
   confirmAction(
@@ -695,6 +917,7 @@ function save() {
           light,
           palette,
           leds,
+          strip,
         });
         load(result, true, true, draft);
         notify("Изменения записаны и проверены");
@@ -703,11 +926,9 @@ function save() {
 }
 function invalid() {
   const bad = draft.keys.find((k, i) => {
-    if (equal(k.travel, saved.keys[i].travel)) return false;
+    if (k.range === saved.keys[i].range && equal(k.travel, saved.keys[i].travel)) return false;
     const t = k.travel;
     const value = t.mode ? t.first : t.press;
-    // The selected switch sets the visible travel; the device calibration
-    // still limits what can actually be written to the keyboard.
     const limit = rangeFor(k);
     return (
       !value ||
@@ -728,8 +949,16 @@ function bar() {
   const name = active && isHardware() ? deviceLabel(active) : draft.board.name;
   setText("#model", name);
   $("#device").title = name + " · Выбрать клавиатуру";
-  $("#profile").hidden = draft.profiles.length < 2;
-  for (const section of ["#matrix", "#toolbar", "#panel"]) $(section).inert = locked;
+  $("#profile").hidden = false;
+  $("#macroOpen").disabled = $("#optionsOpen").disabled = locked || busy || calBusy || calRunning;
+  const extras =
+    !isSayo() &&
+    (!online ||
+      +draft.protocol.split(".")[1] >= 3 ||
+      (draft.protocol.startsWith("1.2.") && +draft.protocol.split(".")[2] >= 1));
+  $("#macroOpen").hidden = $("#optionsOpen").hidden = !extras;
+  for (const section of ["#matrix", "#toolbar", "#panel", "#brush"])
+    $(section).inert = locked || (section === "#matrix" && tab === "light" && lightArea === 1);
   setText("#profile span:nth-child(2)", draft.profiles[draft.profile]);
   setText(
     "#status span",
@@ -921,66 +1150,364 @@ function toggleKey(i, add = !selection.has(i)) {
   controls();
 }
 const matrix = $("#matrix");
-function paintKeyLed(i, custom = true) {
-  if (!draft.leds || isSayo()) return;
-  const idx = ledIndex(draft.keys[i]);
-  if (idx < 0 || idx >= draft.leds.length) return;
-  if (custom) {
-    const [r, g, b] = colorArr(paintColor);
-    draft.leds[idx] = { r, g, b, custom: true };
-  } else {
-    draft.leds[idx] = { ...draft.leds[idx], custom: false };
+let lightArea = 0,
+  brushMode = "paint",
+  gradientEnd = "#69d6ff";
+const lightZone = () => (lightArea ? draft.strip : draft);
+const brushHistory = [[], []],
+  brushRedo = [[], []];
+function resetBrush() {
+  for (const stack of [...brushHistory, ...brushRedo]) stack.length = 0;
+  lightingDrag = false;
+  brushMode = "paint";
+}
+function brushTargets() {
+  return lightArea
+    ? draft.strip.leds.map((_, i) => ({ idx: i, x: i }))
+    : draft.keys.map((key, i) => ({
+        idx: ledIndex(key),
+        x: key.x + key.width / 2,
+        code: key.original,
+        i,
+      }));
+}
+function brushStatus() {
+  if (!$("#paintCount")) return;
+  const zone = lightZone(),
+    items = brushTargets();
+  const custom = items.filter(({ idx }) => zone.leds[idx]?.custom).length;
+  setText("#paintCount", `${custom} из ${items.length}${lightArea ? " диодов" : " клавиш"}`);
+  $("#clearLeds").disabled = !custom;
+  $("#paintUndo").disabled = !brushHistory[lightArea].length;
+  $("#paintRedo").disabled = !brushRedo[lightArea].length;
+  for (const b of all("[data-brush]"))
+    b.setAttribute("aria-pressed", b.dataset.brush === brushMode);
+  for (const b of all("[data-ink]")) b.setAttribute("aria-pressed", b.dataset.ink === paintColor);
+  $("#paintColor").value = paintColor;
+  $("#paintHex").value = paintColor.toUpperCase();
+  for (const b of all("[data-pixel]")) {
+    const i = +b.dataset.pixel,
+      l = zone.leds[i];
+    const color = l.custom
+      ? rgbHex([l.r, l.g, l.b])
+      : zone.light.slot
+        ? rgbHex(zone.palette[zone.light.slot])
+        : `hsl(${(i * 360) / zone.leds.length} 80% 60%)`;
+    b.style.setProperty("--pixel", color);
+    b.setAttribute("aria-pressed", l.custom);
+    b.title = `Диод ${i + 1} · ${l.custom ? color : "Эффект"}`;
   }
+}
+function brushStep(redo) {
+  const from = (redo ? brushRedo : brushHistory)[lightArea],
+    to = (redo ? brushHistory : brushRedo)[lightArea];
+  if (!from.length) return;
+  to.push(lightZone().leds);
+  lightZone().leds = from.pop();
+  brushStatus();
   paint();
   bar();
+}
+function ink(hex) {
+  paintColor = hex.toLowerCase();
+  brushMode = "paint";
+  brushStatus();
+}
+function applyBrush(targets, mode, continuation = false) {
+  const zone = lightZone(),
+    leds = zone.leds;
+  if (!targets.length || !leds?.length) return;
+  if (mode === "sample") {
+    const target = leds[targets[0].idx];
+    if (target?.custom) ink(rgbHex([target.r, target.g, target.b]));
+    else if (zone.light.slot) ink(rgbHex(zone.palette[zone.light.slot]));
+    else notify("У этой клавиши динамический цвет. Выберите окрашенную клавишу.");
+    return;
+  }
+  const start = colorArr(paintColor),
+    end = colorArr(gradientEnd);
+  const min = Math.min(...targets.map((t) => t.x)),
+    max = Math.max(...targets.map((t) => t.x));
+  let changed = false;
+  for (const { idx, x } of targets) {
+    if (!leds[idx]) continue;
+    const t = mode === "gradient" ? (x - min) / Math.max(1, max - min) : 0;
+    const [r, g, b] = start.map((v, i) => Math.round(v + (end[i] - v) * t));
+    const next = mode === "erase" ? { r: 0, g: 0, b: 0, custom: false } : { r, g, b, custom: true };
+    if (equal(leds[idx], next)) continue;
+    if (!changed && !continuation) {
+      const history = brushHistory[lightArea];
+      history.push(leds.slice());
+      if (history.length > 60) history.shift();
+      brushRedo[lightArea].length = 0;
+    }
+    leds[idx] = next;
+    changed = true;
+  }
+  if (changed) {
+    brushStatus();
+    paint();
+    bar();
+  }
+  return changed;
+}
+function connectBrush(surface, selector, index, isStrip) {
+  const active = () => tab === "light" && Boolean(lightArea) === isStrip && !busy && !locked;
+  function stroke(btn) {
+    if (!btn || !lightingDrag) return;
+    const idx = index(btn);
+    if (idx === lightingDrag.last) return;
+    lightingDrag.last = idx;
+    if (applyBrush([{ idx, x: 0 }], lightingDrag.mode, lightingDrag.edited))
+      lightingDrag.edited = true;
+  }
+  surface.addEventListener("pointerdown", (e) => {
+    if (!active() || ![0, 2].includes(e.button)) return;
+    const b = e.target.closest(selector);
+    if (!b) return;
+    const mode = e.button === 2 ? "erase" : e.altKey ? "sample" : brushMode;
+    lightingDrag = { mode, last: -1, edited: false };
+    surface.setPointerCapture(e.pointerId);
+    stroke(b);
+    if (mode === "sample") lightingDrag = false;
+  });
+  surface.addEventListener("pointermove", (e) => {
+    if (active() && lightingDrag && e.buttons)
+      stroke(document.elementFromPoint(e.clientX, e.clientY)?.closest(selector));
+  });
+  for (const event of ["pointerup", "pointercancel", "lostpointercapture"])
+    surface.addEventListener(event, () => (lightingDrag = false));
+  surface.addEventListener("contextmenu", (e) => {
+    if (active()) e.preventDefault();
+  });
+  surface.addEventListener("click", (e) => {
+    const b = e.target.closest(selector);
+    if (active() && e.detail === 0 && b) applyBrush([{ idx: index(b), x: 0 }], brushMode);
+  });
+}
+connectBrush(matrix, ".key", (b) => ledIndex(draft.keys[+b.dataset.index]), false);
+const lightHint = (zone) =>
+  !zone.light.power || !zone.light.brightness
+    ? "Свет выключен. Включите подсветку и проверьте яркость."
+    : "Проведите по " +
+      (lightArea ? "диодам" : "клавишам") +
+      " для окраски. Правая кнопка возвращает эффект.";
+function readColors() {
+  working(async () => {
+    const frame = await bridge.run({ op: "lightFrame", area: lightArea });
+    const targets = brushTargets();
+    const width = Math.max(...draft.keys.map((k) => k.x + k.width)),
+      height = Math.max(...draft.keys.map((k) => k.y + 4));
+    const cells = targets
+      .map(({ i, idx }) => {
+        const [r, g, b] = frame[idx],
+          color = rgbHex([r, g, b]);
+        const dark = r * 299 + g * 587 + b * 114 < 140000;
+        const key = draft.keys[i];
+        const name = key ? label(key.original) : String(idx + 1);
+        const pos = key
+          ? `left:${(key.x * 100) / width}%;top:${(key.y * 100) / height}%;width:${(key.width * 100) / width}%;height:${400 / height}%`
+          : "";
+        return `<button data-sample="${color}" style="--ink:${color};color:${dark ? "white" : "#141b20"};${pos}" title="${escapeHtml(name)} · ${color.toUpperCase()}">${escapeHtml(name)}</button>`;
+      })
+      .join("");
+    dialog(
+      "Снимок RGB с клавиатуры",
+      `<p>Цвета по данным контроллера. Нажмите на ${lightArea ? "диод" : "клавишу"}, чтобы взять цвет для кисти.</p>
+       <div id="ledShot" class="${lightArea ? "strip" : "matrix"}" style="--size:${width}/${height}">${cells}</div><div class="dialog-buttons"><button id="updateShot">${icon("refresh", 16)}Считать ещё раз</button></div>`,
+    );
+    for (const b of all("[data-sample]"))
+      b.onclick = () => {
+        ink(b.dataset.sample);
+        close();
+      };
+    $("#updateShot").onclick = () => {
+      close();
+      readColors();
+    };
+  });
+}
+function lightTools(row) {
+  const zone = lightZone(),
+    targets = brushTargets();
+  row.innerHTML = `${draft.strip ? '<button data-area="0">Клавиши</button><button data-area="1">Боковая лента</button><i class="divider"></i>' : ""}
+  <span class="tool-note" id="paintCount"></span><div class="spacer"></div>
+  ${online ? `<button id="readColors" title="Прочитать текущие цвета с клавиатуры">${icon("eye", 16)} Снимок RGB</button>` : ""}
+  <button id="paintUndo" title="Отменить мазок · Ctrl+Z" aria-label="Отменить мазок">${icon("undo", 16)}</button>
+  <button id="paintRedo" title="Повторить мазок" aria-label="Повторить мазок">${icon("undo", 16)}</button>
+  <label for="power">Подсветка</label>${switchButton("power", zone.light.power > 0, "Подсветка")}`;
+  if ($("#readColors")) $("#readColors").onclick = readColors;
+  for (const b of all("[data-area]")) {
+    b.setAttribute("aria-pressed", +b.dataset.area === lightArea);
+    b.onclick = () => {
+      lightArea = +b.dataset.area;
+      render();
+    };
+  }
+  $("#power").onclick = () => {
+    const old = lightArea ? saved.strip : saved;
+    zone.light.power = zone.light.power ? 0 : old.light.power || 3;
+    render();
+  };
+  $("#paintUndo").onclick = () => brushStep(false);
+  $("#paintRedo").onclick = () => brushStep(true);
+  const editor = $("#brush");
+  const chips = [
+    "#ff5d8f",
+    "#ff5347",
+    "#ffa442",
+    "#ffe678",
+    "#69efbb",
+    "#69d6ff",
+    "#667aff",
+    "#be76ff",
+    "#ffffff",
+    "#000000",
+  ];
+  editor.innerHTML = `${lightArea ? `<div id="stripLeds">${targets.map(({ idx }) => `<button data-pixel="${idx}" aria-label="Диод ${idx + 1}"></button>`).join("")}</div>` : ""}
+    <div class="ink-row">
+    <label class="ink"><input type="color" id="paintColor" aria-label="Цвет кисти"><input aria-label="HEX кисти" id="paintHex" maxlength="7" spellcheck="false"></label>
+    <div class="ink-row chips">${chips.map((color) => `<button style="--ink:${color}" data-ink="${color}" aria-label="Цвет ${color}"></button>`).join("")}</div>
+    <div class="spacer"></div>
+    <button data-brush="paint">Кисть</button><button data-brush="erase">Ластик</button><button data-brush="sample">Пипетка</button></div>
+    <div class="ink-row">
+    <button id="fillAll">Залить всё</button>
+    ${lightArea ? "" : `<button id="fillWasd">WASD</button><button id="fillArrows">Стрелки</button><button id="fillSelected" ${selection.size ? "" : "disabled"}>Выбранные · ${selection.size}</button>`}
+    <label class="ink gradient"><button id="gradient" title="От кисти к выбранному цвету слева направо">Градиент</button><input type="color" id="gradientEnd" aria-label="Конечный цвет" value="${gradientEnd}"></label>
+    <div class="spacer"></div><button class="plain" id="clearLeds">Сбросить цвета</button></div>
+    <p class="tool-note" id="lightHint">${lightHint(zone)}</p>`;
+  if (lightArea) connectBrush($("#stripLeds"), "[data-pixel]", (b) => +b.dataset.pixel, true);
+  for (const b of all("[data-brush]"))
+    b.onclick = () => {
+      brushMode = b.dataset.brush;
+      brushStatus();
+    };
+  for (const b of all("[data-ink]")) b.onclick = () => ink(b.dataset.ink);
+  $("#paintColor").oninput = (e) => ink(e.target.value);
+  $("#paintHex").onchange = (e) => {
+    const hex = e.target.value.trim().replace(/^#/, "");
+    if (/^[a-f0-9]{6}$/i.test(hex)) ink("#" + hex);
+    else {
+      brushStatus();
+      notify("Введите 6 цифр HEX, например #63EFBD.", true);
+    }
+  };
+  $("#gradientEnd").oninput = (e) => (gradientEnd = e.target.value);
+  $("#gradient").onclick = () => applyBrush(targets, "gradient");
+  $("#fillAll").onclick = () => applyBrush(targets, "paint");
+  $("#clearLeds").onclick = () => applyBrush(targets, "erase");
+  if (!lightArea) {
+    $("#fillWasd").onclick = () =>
+      applyBrush(
+        targets.filter((t) => WASD.includes(t.code)),
+        "paint",
+      );
+    $("#fillArrows").onclick = () =>
+      applyBrush(
+        targets.filter((t) => arrows.includes(t.code)),
+        "paint",
+      );
+    $("#fillSelected").onclick = () =>
+      applyBrush(
+        targets.filter((t) => selection.has(t.i)),
+        "paint",
+      );
+  }
+  brushStatus();
 }
 matrix.addEventListener("pointerdown", (event) => {
   const btn = event.target.closest(".key");
   if (!btn || event.button !== 0) return;
   const idx = +btn.dataset.index;
-  if (tab === "light") {
-    if (isSayo() || !draft.leds?.length) return;
-    lightingDrag = true;
+  if (!["travel", "custom", "advanced", "calibrate"].includes(tab)) return;
+  if (tab === "travel" && event.shiftKey) {
+    drag = { index: idx, origin: draft.keys[idx] };
+    selection = new Set([idx]);
     matrix.setPointerCapture(event.pointerId);
-    paintKeyLed(idx, true);
+    paint();
+    controls();
     return;
   }
-  if (!["travel", "custom", "advanced", "calibrate"].includes(tab)) return;
   drag = { index: idx, add: !selection.has(idx) };
   matrix.setPointerCapture(event.pointerId);
   toggleKey(idx, drag.add);
 });
-matrix.addEventListener("contextmenu", (event) => {
-  if (tab !== "light") return;
-  const btn = event.target.closest(".key");
-  if (!btn) return;
-  event.preventDefault();
-  paintKeyLed(+btn.dataset.index, false);
-});
 matrix.addEventListener("pointermove", (event) => {
-  if (tab === "light") {
-    if (!lightingDrag || !event.buttons) return;
-    const btn = document.elementFromPoint(event.clientX, event.clientY)?.closest(".key");
-    if (btn) paintKeyLed(+btn.dataset.index, event.buttons === 2 ? false : true);
-    return;
-  }
   if (!drag || !event.buttons || !["travel", "custom", "advanced"].includes(tab)) return;
   const btn = document.elementFromPoint(event.clientX, event.clientY)?.closest(".key");
   if (btn && +btn.dataset.index !== drag.index) {
     drag.index = +btn.dataset.index;
-    toggleKey(drag.index, drag.add);
+    if (drag.origin) {
+      const a = drag.origin,
+        b = draft.keys[drag.index];
+      const x1 = Math.min(a.x + a.width / 2, b.x + b.width / 2),
+        x2 = Math.max(a.x + a.width / 2, b.x + b.width / 2);
+      selection = new Set(
+        draft.keys.flatMap((k, i) =>
+          k.x < x2 && k.x + k.width > x1 && k.y >= Math.min(a.y, b.y) && k.y <= Math.max(a.y, b.y)
+            ? [i]
+            : [],
+        ),
+      );
+      paint();
+      controls();
+    } else toggleKey(drag.index, drag.add);
   }
 });
-matrix.addEventListener("pointerup", () => (lightingDrag = false));
 matrix.addEventListener("lostpointercapture", () => {
   drag = null;
-  lightingDrag = false;
 });
 matrix.addEventListener("click", (e) => {
   const btn = e.target.closest(".key");
   if (e.detail === 0 && btn) toggleKey(+btn.dataset.index);
 });
 
+matrix.addEventListener("dblclick", (e) => {
+  if (tab !== "travel" || locked || busy) return;
+  const btn = document.elementFromPoint(e.clientX, e.clientY)?.closest(".key");
+  if (!btn) return;
+  const ref = draft.keys[+btn.dataset.index];
+  selection = new Set(
+    draft.keys.flatMap((k, i) => (k.range === ref.range && equal(k.travel, ref.travel) ? [i] : [])),
+  );
+  paint();
+  controls();
+});
+function travelTemplates() {
+  const templates = [
+    ["Печать", 2000, 500, 200, false],
+    ["Игры", 1000, 300, 150, true],
+    ["Быстрая реакция", 300, 100, 100, true],
+    ["Универсальный", 1500, 250, 150, true],
+  ];
+  dialog(
+    "Шаблоны срабатывания",
+    `<p>Выбрано клавиш · ${selection.size}. Модель свитча и диапазон датчика сохранятся.</p>` +
+      templates
+        .map(
+          ([name, act, rt, , enabled], i) =>
+            `<button class="option" data-template="${i}">${name}<small>${mm(act)} мм · ${enabled ? "RT " + mm(rt) : "без RT"}</small></button>`,
+        )
+        .join(""),
+  );
+  for (const b of all("[data-template]"))
+    b.onclick = () => {
+      const [, press, sensitivity, zone, rt] = templates[+b.dataset.template];
+      const keys = selected();
+      const values = keys.map((k) =>
+        presetTravel(
+          { press, down: sensitivity, up: sensitivity, top: zone, bottom: zone, rt },
+          k.range,
+          draft.step,
+        ),
+      );
+      keys.forEach((k, i) => (k.travel = values[i]));
+      close();
+      paint();
+      controls();
+      bar();
+    };
+}
 function switchButton(id, active, name) {
   return `<button id="${id}" class="toggle" role="switch" aria-label="${name}" aria-checked="${active}"><i></i></button>`;
 }
@@ -1006,7 +1533,8 @@ function tools() {
         <button id="all" aria-pressed="${selection.size === draft.keys.length}">Все</button>
         <button id="clear" class="plain" ${selection.size ? "" : "disabled"}>Снять выбор</button>
       </div>
-      <div class="spacer"></div><span class="tool-note">Значения хода показаны на клавишах</span>`;
+      <div class="spacer"></div><button id="templates" ${selection.size ? "" : "disabled"}>${icon("layers", 15)} Шаблоны</button>`;
+    $("#templates").onclick = travelTemplates;
     for (const [id, group] of [
       ["#wasd", WASD],
       ["#arrows", arrows],
@@ -1074,22 +1602,18 @@ function tools() {
       controls();
     };
   } else if (tab === "light") {
-    row.innerHTML =
-      icon("eye") +
-      "ЛКМ — закрасить клавишу, ПКМ — вернуть эффект<div class='spacer'></div><label for='power'>Подсветка</label>" +
-      switchButton("power", draft.light.power > 0, "Подсветка");
-    $("#power").onclick = () => {
-      draft.light.power = draft.light.power ? 0 : saved.light.power || 3;
-      render();
-    };
+    lightTools(row);
   } else if (tab === "calibrate") {
     row.innerHTML = `${icon("pulse")}Калибровка магнитных датчиков и автоматическая подстройка свитчей`;
   } else {
-    row.innerHTML = `${icon("pulse")}${isHardware() ? "Нажимайте клавиши для проверки датчиков." : "Нажмите клавишу на макете, чтобы проверить индикацию."}<div class="spacer"></div><button id="resetTest">${icon("refresh", 15)}Сбросить</button>`;
+    row.innerHTML = `${icon("pulse")}${isHardware() ? "Нажимайте клавиши для проверки датчиков." : "Нажмите клавишу на макете, чтобы проверить индикацию."}<div class="spacer"></div><button id="peakMode" aria-pressed="false">Пики по клавишам</button><button id="resetTest">${icon("refresh", 15)}Сбросить</button>`;
+    $("#peakMode").onclick = () => {
+      testPeakMode = !testPeakMode;
+      $("#peakMode").setAttribute("aria-pressed", testPeakMode);
+      showDepth(liveValues);
+    };
     $("#resetTest").onclick = () => {
-      peak = 0;
-      showDepth(draft.keys.map(() => 0));
-      setText("#last", "—");
+      resetReadings();
     };
   }
 }
@@ -1120,7 +1644,7 @@ function field(id, title, { light = false, big = false, disabled = false } = {})
   const max = light ? 100 : Math.min(...keys.map(rangeFor));
   const min = light || id === "top" || id === "bottom" ? 0 : draft.step;
   const step = light ? 1 : draft.step;
-  const v = light ? draft.light[id] : getValue(keys[0], id);
+  const v = light ? lightZone().light[id] : getValue(keys[0], id);
   const mixed = !light && keys.some((k) => getValue(k, id) !== v);
   const val = mixed ? "" : light ? v : mm(v);
   const on = disabled ? "disabled" : "";
@@ -1146,8 +1670,11 @@ function bindFields() {
       v = +range.value;
       input.value = light ? v : mm(v);
       range.style.setProperty("--fill", (100 * (v - range.min)) / (range.max - range.min) + "%");
-      if (light) draft.light[id] = v;
-      else {
+      if (light) {
+        const z = lightZone();
+        z.light[id] = v;
+        setText("#lightHint", lightHint(z));
+      } else {
         selected().forEach((k) => {
           k.travel[travelField(k, id)] = v;
           if (id === "act" && !k.travel.mode) k.travel.release = v;
@@ -1210,17 +1737,20 @@ function drawHero(sw) {
 }
 function activeSwitch(key) {
   return (
-    byId.get(key?.preset) || switches.find((sw) => sw.axis && sw.axis === key?.axis) || fallback
+    byId.get(key?.preset) ||
+    switches.find((sw) => sw.axis && sw.axis === (key?.curve ?? key?.axis)) ||
+    fallback
   );
 }
-// The model name is local metadata only. Invalidate it after any external
-// change to this key's reported switch, calibration range or thresholds.
-const presetKey = (state) => "mkod.presets." + modelId(state.board) + "." + state.profile;
+// Local labels must never replace a hardware measurement. Ignore pre-0.6
+// labels that could be stored without changing the sensor configuration.
+const presetKey = (state) => "mkod.presets.v3." + modelId(state.board) + "." + state.profile;
+const fingerprint = (k) => [k.axis, k.range, k.coefficient, k.travel];
 function rememberPresets(state, source) {
   const labels = state.keys.map((k, i) => {
-    const id = source.keys[i].preset;
-    return byId.has(id) && equal(source.keys[i].travel, k.travel)
-      ? [k.axis, k.hwRange ?? k.range, k.travel, id]
+    const p = source.keys[i];
+    return byId.get(p.preset)?.travel === k.range && equal(p.travel, k.travel)
+      ? [fingerprint(k), p.preset]
       : null;
   });
   try {
@@ -1235,14 +1765,8 @@ function restorePresets(state, source) {
       : JSON.parse(localStorage.getItem(presetKey(state)));
     state.keys.forEach((k, i) => {
       const entry = labels?.[i];
-      if (
-        entry &&
-        byId.has(entry[3]) &&
-        equal(entry.slice(0, 3), [k.axis, k.hwRange ?? k.range, k.travel])
-      ) {
-        k.preset = entry[3];
-        k.range = byId.get(entry[3]).travel;
-      }
+      if (entry && byId.get(entry[1])?.travel === k.range && equal(entry[0], fingerprint(k)))
+        k.preset = entry[1];
     });
   } catch {}
 }
@@ -1269,9 +1793,11 @@ function drawHub() {
   const active = new Set(selected().map((k) => activeSwitch(k).id));
   setText(
     "#hubDesc",
-    draft.capabilities.actuation
-      ? "Выберите свитч — его ход и профиль срабатывания применятся к клавишам."
-      : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
+    !isSayo() && !draft.switch_writable
+      ? "Прошивка не поддерживает свободный выбор диапазона. Каталог доступен для просмотра."
+      : draft.capabilities.actuation
+        ? "Выберите свитч — его ход и профиль срабатывания применятся к клавишам."
+        : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
   );
   setText("#matches", `Найдено ${match.length} из ${switches.length}`);
   $("#clearFilters").hidden = !(query || maker || length);
@@ -1307,7 +1833,7 @@ function initHub() {
   $("#backToBoard").onclick = backToBoard;
 }
 function switchDialog(sw) {
-  const canApply = draft.capabilities.actuation && !locked;
+  const canApply = draft.capabilities.actuation && draft.switch_writable && !locked;
   const intro = `<div class="preview studio-view" style="--tint:${sw.stem}">
        <div class="studio-frame">${switchArt(sw, "studio")}<span aria-hidden="true">↔ Вращайте модель</span></div>
        <div class="studio-info">
@@ -1322,13 +1848,14 @@ function switchDialog(sw) {
          <span>Размеры приблизительные</span>
        </div>
      </div>`;
-  const note =
-    "<p>Ход свитча задаёт рабочий предел клавиш. Пороги учитывают калибровку клавиатуры. Проверьте совместимость свитча с платой.</p>";
+  const note = online
+    ? `<p>${sw.axis === 14608 ? "Для Yaoguang HE используется общая таблица SparkLink. На SU66 Max этот коэффициент ещё не проверен." : sw.axis ? "Будут записаны ход и коэффициент магнита." : "Точного коэффициента для этой модели нет. Изменится диапазон, текущий коэффициент сохранится."} Выбирайте установленный свитч. После физической замены выполните калибровку.</p>`
+    : "<p>В деморежиме изменения сохраняются локально.</p>";
   dialog(
     sw.brand + " " + sw.name,
     intro +
       (!canApply
-        ? "<p>Для этого устройства доступен только просмотр. Настройки срабатывания недоступны.</p>"
+        ? "<p>Для этого устройства доступен только просмотр. Контроллер не подтвердил свободную настройку диапазона.</p>"
         : `<div class="preset-fields"><label>Клавиши<select id="scope"><option value="all">Все клавиши (${draft.keys.length})</option><option value="selected" ${!selection.size ? "disabled" : ""}>Выбранные (${selection.size})</option></select></label>
     <label>Срабатывание, мм<input type="number" inputmode="decimal" id="presetPress" step="${draft.step / 1000}" min="${draft.step / 1000}"></label>
     <p id="limits"></p></div><div id="summary"></div>${note}
@@ -1363,17 +1890,16 @@ function switchDialog(sw) {
     submit = $("#setPreset");
   const targets = () => (scope.value === "all" ? draft.keys : selected());
   const base = hubProfile(sw.travel, draft.step);
-  const targetRange = (k) => (online ? Math.min(sw.travel, k.hwRange ?? k.range) : sw.travel);
   function preview() {
     const keys = targets();
-    const limit = Math.min(...keys.map(targetRange));
+    const limit = sw.travel;
     const value = press.valueAsNumber * 1000;
     press.max = limit / 1000;
     submit.disabled = true;
     setText(
       "#limits",
-      online && limit < sw.travel
-        ? `Ход свитча ${mm(sw.travel)} мм · клавиатура до ${mm(limit)} мм`
+      online
+        ? `Ход в клавиатуре · ${[...new Set(keys.map((k) => mm(saved.keys[draft.keys.indexOf(k)].range)))].join(" / ")} → ${mm(limit)} мм`
         : "Ход клавиш до " + mm(limit) + " мм",
     );
     try {
@@ -1645,14 +2171,14 @@ function customPanel() {
   }
 }
 function lightPanel() {
-  const light = draft.light;
+  const zone = lightZone(),
+    light = zone.light;
   const names = { 0: "Статичный", 1: "Волна", 7: "Дыхание", 16: "На нажатие" };
   const effects = Array.from(
-    { length: draft.effects },
+    { length: zone.effects },
     (_, i) =>
       `<option value="${i}" ${light.effect === i ? "selected" : ""}>${names[i] || "Эффект " + (i + 1)}</option>`,
   ).join("");
-  const customCount = draft.leds?.filter((l) => l.custom).length || 0;
   $("#panel").innerHTML = `
     <article>${cardHead("sun", "Эффект")}
       <label class="stack">Режим<select id="effect">${effects}</select></label>
@@ -1660,14 +2186,10 @@ function lightPanel() {
     </article>
     <article>${cardHead("sliders", "Параметры")}${field("brightness", "Яркость", { light: true })}${field("speed", "Скорость", { light: true, disabled: !light.effect })}</article>
     <article>${cardHead("layers", "Палитра")}
-      <div id="swatches">${draft.palette.map((color, i) => `<button data-color="${i}" style="--color:${rgbHex(color)}" aria-label="${i ? "Цвет " + i : "Радуга"}" aria-pressed="${i === light.slot}"></button>`).join("")}</div>
-      ${light.slot === 0 ? "<p>Радуга</p>" : `<label class="picker">Изменить цвет <span id="hex">${rgbHex(draft.palette[light.slot])}</span><input type="color" id="color" value="${rgbHex(draft.palette[light.slot])}"></label>`}
+      <div id="swatches">${zone.palette.map((color, i) => `<button data-color="${i}" style="--color:${rgbHex(color)}" aria-label="${i ? "Цвет " + i : "Радуга"}" aria-pressed="${i === light.slot}"></button>`).join("")}</div>
+      ${light.slot === 0 ? "<p>Радуга</p>" : `<label class="picker">Изменить цвет <span id="hex">${rgbHex(zone.palette[light.slot])}</span><input type="color" id="color" value="${rgbHex(zone.palette[light.slot])}"></label>`}
     </article>
-    <article class="per-key-light">${cardHead("layers", "Индивидуальная подсветка")}
-      <p>Нажмите или проведите мышью по клавише, чтобы задать её собственный цвет. Правый клик возвращает клавишу к эффекту.</p>
-      <div class="paint-row"><label class="picker">Цвет кисти <span id="paintHex">${paintColor}</span><input type="color" id="paintColor" value="${paintColor}" aria-label="Цвет кисти"></label>
-      <span class="tool-note">Индивидуальных цветов: ${customCount}</span><button id="clearLeds" class="plain">${icon("undo", 15)}Очистить все</button></div>
-    </article>`;
+  `;
   $("#direction").value = light.direction;
   $("#effect").onchange = (e) => {
     light.effect = +e.target.value;
@@ -1681,28 +2203,19 @@ function lightPanel() {
     (b) =>
       (b.onclick = () => {
         light.slot = +b.dataset.color;
-        if (light.slot) paintColor = rgbHex(draft.palette[light.slot]);
+
         render();
       }),
   );
   if ($("#color"))
     $("#color").oninput = (e) => {
-      draft.palette[light.slot] = colorArr(e.target.value);
+      zone.palette[light.slot] = colorArr(e.target.value);
       setText("#hex", e.target.value);
       $("#swatches [aria-pressed=true]").style.setProperty("--color", e.target.value);
+      brushStatus();
       bar();
       paint();
     };
-  $("#paintColor").oninput = (e) => {
-    paintColor = e.target.value;
-    setText("#paintHex", paintColor);
-  };
-  $("#clearLeds").onclick = () => {
-    if (!draft.leds?.length) return;
-    draft.leds = draft.leds.map((l) => ({ ...l, custom: false }));
-    render();
-    notify("Индивидуальные цвета очищены. Нажмите «Применить» для записи.");
-  };
   bindFields();
 }
 const ADV_TYPES = ["SOCD", "DKS", "MPT", "MT", "TGL", "END", "RS"];
@@ -2306,28 +2819,62 @@ async function finishCalibration(save) {
   }
 }
 
+let testPeaks = [],
+  testCount = 0,
+  testPeakMode = false;
+function resetReadings() {
+  peak = testCount = 0;
+  testPeaks = draft.keys.map(() => 0);
+  setText("#last", "—");
+  showDepth(testPeaks.slice());
+}
 function showDepth(values) {
   liveValues = values.slice();
   const display = draft.board.protocol === "SayoV2" ? String : mm3;
+  const measured = online ? saved.keys : draft.keys;
   const depth = Math.max(...values);
   const index = values.indexOf(depth);
   peak = Math.max(peak, depth);
+  for (const [i, v] of values.entries()) {
+    if (!testPeaks[i] && v > 0) testCount++;
+    testPeaks[i] = Math.max(testPeaks[i], v);
+  }
+  setText(
+    "#testCount",
+    `Сигнал · ${testCount} из ${values.length}${draft.board.protocol === "SayoV2" ? " датчиков" : " клавиш"}`,
+  );
   all(".key").forEach((b, i) => {
-    const t = draft.keys[i].travel;
+    const t = measured[i].travel;
     b.classList.add("values");
     b.classList.toggle("pressed", values[i] > 0);
     b.classList.toggle(
       "full",
       draft.capabilities.actuation ? values[i] >= (t.mode ? t.first : t.press) : values[i] > 0,
     );
-    b.style.setProperty("--depth", Math.min(100, (values[i] * 100) / draft.keys[i].range) + "%");
-    b.lastChild.textContent = display(values[i]);
+    b.style.setProperty("--depth", Math.min(100, (values[i] * 100) / measured[i].range) + "%");
+    const value = testPeakMode ? testPeaks[i] : values[i];
+    const text = display(value);
+    if (b.lastChild.textContent !== text) b.lastChild.textContent = text;
+    b.classList.toggle("recorded", testPeakMode && value > 0);
+    b.classList.toggle("over-range", draft.capabilities.actuation && value > measured[i].range);
   });
   if (depth) setText("#last", label(draft.keys[index].original));
+  if ($("#rangeReadout") && (depth || $("#last").textContent === "—")) {
+    const range = measured[index].range;
+    const pending = draft.keys[index].range !== range;
+    const different = !depth && measured.some((k) => k.range !== range);
+    setText(
+      "#rangeReadout",
+      (different
+        ? "У клавиш разный ход"
+        : (online ? "В клавиатуре " : "В демо ") + mm(range) + " мм") +
+        (pending ? " · изменения не записаны" : depth > range ? " · проверьте калибровку" : ""),
+    );
+  }
   if ($("#current")) setText("#current", display(depth));
   if ($("#peak")) setText("#peak", display(peak));
   if ($("#gauge"))
-    $("#gauge").style.width = Math.min(100, (depth * 100) / draft.keys[index].range) + "%";
+    $("#gauge").style.width = Math.min(100, (depth * 100) / measured[index].range) + "%";
 }
 async function monitor() {
   const token = ++capture;
@@ -2351,14 +2898,14 @@ async function monitor() {
   }
 }
 function testPanel() {
-  peak = 0;
+  testPeakMode = false;
   const raw = draft.board.protocol === "SayoV2";
   const unit = raw ? "отсч." : "мм";
   $("#panel").innerHTML = `
     <article>${cardHead("keyboard", "Последняя клавиша")}<strong class="reading" id="last">—</strong></article>
-    <article>${cardHead("pulse", raw ? "Сигнал датчика" : "Текущий ход")}<strong class="reading"><span id="current">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong><div class="meter"><i id="gauge"></i></div></article>
-    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong></article>`;
-  showDepth(draft.keys.map(() => 0));
+    <article>${cardHead("pulse", raw ? "Сигнал датчика" : "Текущий ход")}<strong class="reading"><span id="current">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong><div class="meter"><i id="gauge"></i></div>${raw ? "" : '<p id="rangeReadout"></p>'}</article>
+    <article>${cardHead("stroke", "Максимум за тест")}<strong class="reading"><span id="peak">${raw ? "0" : "0,000"}</span> <small>${unit}</small></strong><p id="testCount"></p></article>`;
+  resetReadings();
   if (isHardware() && !busy) monitor();
 }
 matrix.addEventListener("pointerdown", (event) => {
@@ -2408,6 +2955,8 @@ function render() {
   };
   if (!tabs[tab]) tab = Object.keys(tabs).find((key) => tabs[key]);
   document.body.dataset.tab = tab;
+  $("#brush").hidden = tab !== "light";
+  document.body.classList.toggle("strip-mode", tab === "light" && lightArea === 1);
   all("nav [data-tab]").forEach((b) => {
     b.hidden = !tabs[b.dataset.tab];
     if (b.dataset.tab === tab) b.setAttribute("aria-current", "page");
@@ -2444,6 +2993,7 @@ $("#refresh").onclick = () => (isHardware() ? refresh() : connectDevice());
 $("#profile").onclick = chooseProfile;
 $("#undo").onclick = () => {
   draft = structuredClone(saved);
+  resetBrush();
   if (systemTab !== "linux") systemTab = draft.system_mode === 1 ? "mac" : "win";
   render();
 };
@@ -2455,12 +3005,13 @@ $("#introHelp").onclick = $("#help").onclick = () =>
   <h3>Подключение</h3>
   <p>Подключите клавиатуру кабелем и закройте другие конфигураторы. ${bridge.desktop ? "" : "Нажмите «Подключить» и разрешите доступ в окне Chrome или Edge. "}MKOD определит производителя, модель и доступные настройки. Если подключено несколько клавиатур, выберите нужную в верхнем меню.</p>
   <h3>Настройка</h3>
-  <p>Щелчок добавляет клавишу к выбору или снимает её. Для группы проведите по клавишам с зажатой кнопкой. Щёлкните число, чтобы ввести точное значение в миллиметрах.</p>
+  <p>Щелчок добавляет клавишу к выбору или снимает её. Для группы проведите по клавишам с зажатой кнопкой. В разделе «Срабатывание» удерживайте Shift для прямоугольного выделения. Двойной щелчок выбирает все клавиши с тем же диапазоном и настройками. Щёлкните число, чтобы ввести точное значение в миллиметрах.</p>
   <p>Кнопка «Применить» записывает изменения в активный профиль. В деморежиме кнопка «Сохранить» меняет только локальную копию.</p>
-  <h3>Магнитные свитчи</h3><p>Перетаскивайте свитч для вращения. Кнопка «Вид сверху» показывает форму штока, а «В разборе» разделяет детали. У выбранного свитча ход станет рабочим пределом клавиш с учётом диапазона клавиатуры. Настройки не меняют калибровку.</p>
+  <h3>Магнитные свитчи</h3><p>Перетаскивайте свитч для вращения. Кнопка «Вид сверху» показывает форму штока, а «В разборе» разделяет детали. При поддержке контроллером свободной настройки «Применить» записывает диапазон датчика и, если есть в таблице, коэффициент магнита. Тест показывает реальные показания. Механический ход задаёт сам свитч. После замены откалибруйте клавиши.</p>
   <p><b>Custom Key</b> — слои Main/Fn1–Fn3 и системные раскладки WIN/MAC, а также локальный слой LINUX. <b>Advanced Key</b> — SOCD, DKS, MPT, MT, TGL, END и Rapid Snap.</p>
   <p><b>Калибровка</b> запускает измерение силы магнитов: нажимайте каждую клавишу до упора, после статуса NEW калибровка сохранится автоматически. <b>Подсветка</b> красится индивидуально: ЛКМ по клавише, ПКМ — сброс.</p>
   <p>Для SayoDevice O3C доступны простые назначения FN0 и тест трёх датчиков. Настройки хода, подсветки и частоты пока недоступны.</p>
+  <h3>Макросы и профили</h3><p>Составьте макрос из нажатий, отпусканий и пауз, сохраните слот и назначьте его в Custom Key. В меню активного профиля можно сохранить настройки в JSON и проверить их перед переносом на такую же модель.</p>
   <h3>Быстрые действия</h3><p>Ctrl + A — все клавиши. Ctrl + S — сохранить. Esc — закрыть окно.</p>`,
   );
 $("#details").onclick = () => {
@@ -2481,7 +3032,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.5.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.6.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;
@@ -2500,6 +3051,10 @@ document.addEventListener("visibilitychange", () => {
 document.addEventListener("keydown", (e) => {
   if (busy || locked || !draft || $("#modal").open || e.target.matches("input,select")) return;
   if (e.ctrlKey || e.metaKey) {
+    if (tab === "light" && ["KeyZ", "KeyY"].includes(e.code)) {
+      e.preventDefault();
+      brushStep(e.shiftKey || e.code === "KeyY");
+    }
     if (e.code === "KeyS") {
       e.preventDefault();
       save();

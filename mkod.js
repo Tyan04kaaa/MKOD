@@ -98,6 +98,24 @@ function __wbg_get_imports() {
             const ret = new Uint8Array(arg0);
             return ret;
         },
+        __wbg_new_707fb093a71492f9: function(arg0, arg1) {
+            try {
+                var state0 = {a: arg0, b: arg1};
+                var cb0 = (arg0, arg1) => {
+                    const a = state0.a;
+                    state0.a = 0;
+                    try {
+                        return wasm_bindgen_5eafcc04e7d07f35___convert__closures_____invoke___js_sys_9d45266840dcf84___Function_fn_wasm_bindgen_5eafcc04e7d07f35___JsValue_____wasm_bindgen_5eafcc04e7d07f35___sys__Undefined___js_sys_9d45266840dcf84___Function_fn_wasm_bindgen_5eafcc04e7d07f35___JsValue_____wasm_bindgen_5eafcc04e7d07f35___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                    } finally {
+                        state0.a = a;
+                    }
+                };
+                const ret = new Promise(cb0);
+                return ret;
+            } finally {
+                state0.a = 0;
+            }
+        },
         __wbg_new_from_slice_b5529499a248b8b0: function(arg0, arg1) {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return ret;
@@ -134,6 +152,10 @@ function __wbg_get_imports() {
             const ret = Promise.resolve(arg0);
             return ret;
         },
+        __wbg_setTimeout_1ce61f21c2bf8783: function(arg0, arg1) {
+            const ret = setTimeout(arg0, arg1 >>> 0);
+            return ret;
+        },
         __wbg_static_accessor_GLOBAL_5b59c807dad946c8: function() {
             const ret = typeof global === 'undefined' ? undefined : global;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
@@ -159,7 +181,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 83, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 94, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_5eafcc04e7d07f35___convert__closures_____invoke___wasm_bindgen_5eafcc04e7d07f35___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_5eafcc04e7d07f35___JsError___true_);
             return ret;
         },
@@ -473,7 +495,7 @@ async function __wbg_init_once(module_or_path) {
     }
 
     if (module_or_path === undefined) {
-        module_or_path = new URL('mkod_bg.wasm?v=cbcb6660aa28', import.meta.url);
+        module_or_path = new URL('mkod_bg.wasm?v=f94f9fd6bfd2', import.meta.url);
     }
     const imports = __wbg_get_imports();
 
