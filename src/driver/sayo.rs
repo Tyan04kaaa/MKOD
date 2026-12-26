@@ -102,14 +102,16 @@ impl<T: Transport> Sayo<T> {
         notice: &mut Option<String>,
     ) -> Result<Vec<u8>> {
         let address = Address::new(self.board.usage_page, command, index);
-        let (echo, data): (u8, &[u8]) = match command {
-            0x15 if index == 1 => (0x13, &[]),
-            0 | 2 | 3 | 16 | 17 | 20 | 28 => (0x13, &[]),
+        let (data, retries): (&[u8], [u8; 2]) = match command {
+            // O3C depth is a separate live-poll command: echo 0x12 and one
+            // zero byte. The config-style empty 0x13 request gets bare 0x4004.
+            0x15 if index == 1 => (&[0], [0x12, 0x12]),
+            0 | 2 | 3 | 16 | 17 | 20 | 28 => (&[], [0x13, 0x03]),
             _ => return Err(UNSUPPORTED.into()), // in particular, never repeat Save
         };
         let mut previous: Option<Vec<u8>> = None;
         let mut first_error = None;
-        for attempt in [echo, 0x03] {
+        for (attempt_index, attempt) in retries.into_iter().enumerate() {
             let result = self
                 .exchange(address, attempt, data)
                 .await
@@ -127,7 +129,7 @@ impl<T: Transport> Sayo<T> {
                     bytes,
                     header_only: false,
                 }) => {
-                    if attempt == echo
+                    if attempt_index == 0
                         && command == 0
                         && (bytes.len() < 4 || u16_at(&bytes, 0) != 9)
                     {
@@ -152,7 +154,7 @@ impl<T: Transport> Sayo<T> {
                     }
                     previous = Some(bytes);
                 }
-                Err(e) if attempt == echo => first_error = Some(e),
+                Err(e) if attempt_index == 0 => first_error = Some(e),
                 Err(e) => {
                     return Err(match first_error {
                         Some(first) if first != e => format!("{first} Повтор · {e}"),

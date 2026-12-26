@@ -306,7 +306,7 @@ for (const [usagePage, usage] of [
   assert.equal(sayo.capabilities.actuation, false);
   assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
   if (usagePage === 0xff12)
-    assert.deepEqual(device.depthHeader, [0x22, 0x13, 0x3b, 0x14, 4, 0, 0x15, 1]);
+    assert.deepEqual(device.depthHeader, [0x22, 0x12, 0x3c, 0x13, 5, 0, 0x15, 1]);
   await assert.rejects(bridge.run({ op: "rate", hz: 4000 }));
   const apply = (code) =>
     bridge.run({
@@ -368,14 +368,17 @@ for (const usagePage of [0xff11, 0xff12]) {
 
   const device = hid.create(catalog[2], {
     analog: 20,
-    depthConfigEchoOnly: true,
+    depthQueryRequiresPoll: true,
     collections: [{ usagePage, usage: usagePage === 0xff11 ? 1 : 2 }],
   });
   hid.requestDevice = async () => [device];
   const initial = await bridge.connect();
   assert.equal(initial.pad.readOnly, false);
   assert.equal(initial.pad.analog, 20);
-  assert.equal(device.packets.find(r => r.cmd === 0x15).echo, 0x13);
+  assert.deepEqual(
+    device.packets.filter((r) => r.cmd === 0x15).map(({ echo, length }) => ({ echo, length })),
+    [{ echo: 0x12, length: 1 }],
+  );
   assert.deepEqual(device.writes, []);
   assert.deepEqual(device.commits, []);
 

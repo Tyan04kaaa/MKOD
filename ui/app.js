@@ -3603,7 +3603,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.7.1 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.7.2 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;

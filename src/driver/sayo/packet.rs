@@ -132,9 +132,9 @@ mod tests {
     #[test]
     fn depth_frame_and_trimmed_odd_reply() {
         let depth = Address::new(0xff12, 0x15, 1);
-        let request = depth.encode(0x13, &[]).unwrap();
+        let request = depth.encode(0x12, &[0]).unwrap();
         assert_eq!(request.len(), 1024);
-        assert_eq!(&request[..8], &[0x22, 0x13, 0x3b, 0x14, 4, 0, 0x15, 1]);
+        assert_eq!(&request[..8], &[0x22, 0x12, 0x3c, 0x13, 5, 0, 0x15, 1]);
         let body = [0x12, 0x3e, 0x2c, 7, 0, 0x15, 1, 0, 25, 0];
         let reply = depth.decode(0x12, &body).unwrap();
         assert_eq!(reply.bytes, [0, 25, 0]);

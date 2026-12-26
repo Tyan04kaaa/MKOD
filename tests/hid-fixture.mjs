@@ -120,7 +120,10 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           queueMicrotask(() => this.dispatchEvent(response));
           return;
         }
-        if (this.depthConfigEchoOnly && (frame[1] !== 0x13 || length !== 0)) {
+        if (
+          this.depthQueryRequiresPoll &&
+          (frame[1] !== 0x12 || length !== 1 || frame[8] !== 0)
+        ) {
           frame.fill(0, 8);
           view.setUint16(4, 0x4004, true);
           view.setUint16(2, sum());
