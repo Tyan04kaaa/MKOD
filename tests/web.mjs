@@ -69,6 +69,30 @@ for (const config of catalog.slice(0, 2)) {
   });
   assert.deepEqual(device.commits, [2]);
   assert.equal(state.keys[w].travel.press, 1321);
+  assert.equal(state.keys[w].range, 3390);
+  assert.equal(state.keys[w].coefficient, 20100);
+  const preset = (curve, range) =>
+    bridge.run({
+      op: "apply",
+      profile: 0,
+      keys: [{ row, col, code, travel: state.keys[w].travel, preset: { curve, range } }],
+    });
+  const shorter = await preset(14608, 3200);
+  assert.equal(shorter.keys[w].range, 3200);
+  assert.equal(shorter.keys[w].coefficient, 18432);
+  assert.equal(shorter.keys[w].axis, 12464);
+  const sensor = new DataView(device.travel.get(row * 32 + col).buffer);
+  assert.equal(sensor.getUint16(19, true), 3200);
+  assert.equal(sensor.getUint16(21, true), 18432);
+  device.depth = 3390;
+  assert.equal((await bridge.run({ op: "depth" }))[w], 3390);
+  await assert.rejects(preset(14608, 3500));
+  device.fixedSwitch = true;
+  await bridge.run({ op: "read" });
+  await assert.rejects(preset(4112, 3500));
+  assert.deepEqual(device.commits, [2, 2]);
+  device.fixedSwitch = false;
+  await bridge.run({ op: "read" });
   const p1 = result.keys[0],
     p2 = result.keys[1];
   let adv = await bridge.run({ op: "advancedRead" });
@@ -155,6 +179,63 @@ for (const config of catalog.slice(0, 2)) {
     leds,
   });
   assert.deepEqual(lit.leds[0], { r: 11, g: 22, b: 33, custom: true });
+  assert.equal(device.commands.filter((n) => n === 0x0504).length, 1);
+  const strip = structuredClone(lit.strip);
+  strip.leds[37] = { r: 1, g: 2, b: 3, custom: true };
+  strip.light.speed = 42;
+  strip.palette[1] = [24, 43, 39];
+  const both = await bridge.run({ op: "apply", profile: 0, keys: [], strip });
+  assert.deepEqual(both.strip, strip);
+  assert.deepEqual(device.strip[37], [3, 2, 1, 255]);
+  assert.deepEqual(both.leds, lit.leds);
+  assert.equal(device.commands.filter((n) => n === 0x0504).length, 2);
+  const rgb = await bridge.run({ op: "lightFrame", area: 1 });
+  assert.equal(rgb.length, 38);
+  assert.deepEqual(rgb[37], [1, 2, 3]);
+  await assert.rejects(bridge.run({ op: "lightFrame", area: 2 }));
+  const beforeCommits = device.commits.length;
+  device.ignoreLeds = true;
+  const rejected = structuredClone(lit.leds);
+  rejected[125] = { r: 10, g: 0, b: 0, custom: true };
+  await assert.rejects(bridge.run({ op: "apply", profile: 0, keys: [], leds: rejected }));
+  assert.equal(device.commands.filter((n) => n === 0x0504).length, 3);
+  assert.equal(device.commits.length, beforeCommits);
+  device.ignoreLeds = false;
+  await bridge.run({ op: "read" });
+  const before = await bridge.run({ op: "optionsRead" });
+  assert.deepEqual(before, { sleep: 5, shake: true });
+  const next = { sleep: 10, shake: false };
+  assert.deepEqual(await bridge.run({ op: "optionsSet", profile: 0, before, next }), next);
+  await assert.rejects(bridge.run({ op: "optionsSet", profile: 0, before, next }));
+  const read = () => bridge.run({ op: "macroRead", slot: 2 });
+  const write = (data) => bridge.run({ op: "macroSet", profile: 0, slot: 2, data });
+  await assert.rejects(bridge.run({ op: "macroRead", slot: 16 }));
+  assert.equal((await read()).limit, 944);
+  const sequence = {
+    valid: true,
+    mode: 0,
+    repeat: 3,
+    actions: Array.from({ length: 16 }, (_, i) => ({ down: i % 2 === 0, delay: 30 + i, code: 4 })),
+  };
+  await assert.rejects(write({ ...sequence, actions: sequence.actions.slice(0, 1) }));
+  assert.equal(device.macros.size, 0);
+  await read();
+  assert.deepEqual((await write(sequence)).data, sequence);
+  assert.equal(device.commits.at(-1), 6);
+  assert.deepEqual([...device.pages.get(512).slice(0, 4)], [4, 0, 30, 128]);
+  assert.deepEqual([...device.pages.get(513).slice(0, 4)], [4, 0, 45, 0]);
+  const macroCommits = device.commits.length;
+  device.macros.get(2)[3]++;
+  await assert.rejects(write({ ...sequence, repeat: 5 }));
+  await read();
+  device.ignorePage = true;
+  await assert.rejects(
+    write({ ...sequence, actions: sequence.actions.map((a) => ({ ...a, code: 5 })) }),
+  );
+  assert.equal(device.commits.length, macroCommits);
+  device.ignorePage = false;
+  await read();
+  assert.equal((await write({ ...sequence, actions: [] })).data.actions.length, 0);
   const sys = await bridge.run({
     op: "apply",
     profile: 0,

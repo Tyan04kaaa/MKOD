@@ -209,6 +209,7 @@ fn serve(mut devices: Devices, open: bool) -> Result<()> {
                     include_bytes!("../../ui/index.html"),
                 ),
                 "/style.css" => ("text/css", include_bytes!("../../ui/style.css")),
+                "/library.js" => ("text/javascript", include_bytes!("../../ui/library.js")),
                 "/app.js" => ("text/javascript", include_bytes!("../../ui/app.js")),
                 "/bridge.js" => ("text/javascript", include_bytes!("../../ui/bridge.js")),
                 "/geometry.js" => ("text/javascript", include_bytes!("../../ui/geometry.js")),

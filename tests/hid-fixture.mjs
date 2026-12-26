@@ -36,6 +36,14 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       this.travel = new Map();
       this.commits = [];
       this.effects = 20;
+      this.strip = Array.from({ length: 38 }, () => [0, 0, 0, 0]);
+      this.colors = new Map();
+      this.pending = new Map();
+      this.frame = 0;
+      this.sleep = 5;
+      this.shake = 1;
+      this.macros = new Map();
+      this.pages = new Map();
       this.commands = [];
     }
     async open() {
@@ -107,9 +115,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           }
           if (x === 4) {
             const end = packet.subarray(4, 36).indexOf(0);
-            this.profiles[y] = new TextDecoder().decode(
-              packet.subarray(4, end < 0 ? 36 : 4 + end),
-            );
+            this.profiles[y] = new TextDecoder().decode(packet.subarray(4, end < 0 ? 36 : 4 + end));
           }
           break;
         case 0x0204:
@@ -132,19 +138,46 @@ export function installHid({ catalog = [], initial = [] } = {}) {
             }
           }
           break;
+        case 0x020d:
+          if (x === 1) view.setUint16(3, this.sleep, true);
+          else this.sleep = view.getUint16(3, true);
+          break;
+        case 0x0210:
+          if (x === 1) a[3] = this.shake;
+          else this.shake = y;
+          break;
+        case 0x020e:
+          a[3] = 16;
+          view.setUint16(4, 960, true);
+          break;
+        case 0x0701:
+          if (this.macros.has(x)) a.set(this.macros.get(x), 3);
+          break;
+        case 0x0702:
+          this.macros.set(x, packet.slice(3));
+          break;
+        case 0x0703:
+          if (this.pages.has(x * 256 + y)) a.set(this.pages.get(x * 256 + y), 4);
+          break;
+        case 0x0704:
+          if (!this.ignorePage) this.pages.set(x * 256 + y, packet.slice(4));
+          break;
+        case 0x0207:
+          a[3] = this.fixedSwitch ? 2 : 0;
+          break;
         case 0x020c:
           a[3] = 1;
           break;
         case 0x0208:
-          a[3] = this.effects ? 1 : 0;
-          a[5] = this.effects;
+          if (this.effects) a.set([2, 0, this.effects, 6, 15, 1, 5, 1, 38], 3);
           break;
         case 0x0305:
           for (const key of this.config.keys) if (key.row === x) a[3 + 2 * key.col] = 1;
           break;
         case 0x0301:
           for (const [i, key] of this.config.keys.entries())
-            if (key.row === y) view.setUint16(4 + key.col * 2, this.layers[x]?.[i] ?? key.code, true);
+            if (key.row === y)
+              view.setUint16(4 + key.col * 2, this.layers[x]?.[i] ?? key.code, true);
           break;
         case 0x0303:
           for (const [i, key] of this.config.keys.entries())
@@ -166,7 +199,8 @@ export function installHid({ catalog = [], initial = [] } = {}) {
               [11, 150],
               [13, 150],
               [21, 12464],
-              [23, 3500],
+              [23, 3390],
+              [25, 20100],
             ])
               view.setUint16(i, n, true);
           break;
@@ -174,28 +208,41 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           this.travel.set(x * 32 + y, a.slice(4));
           break;
         case 0x0403:
-          if (x === 1 && y === 2) view.setUint16(8, 1150, true);
+          if (x === 1 && y === 2) view.setUint16(8, this.depth ?? 1150, true);
           if (x === 2) {
             for (const [i, key] of this.config.keys.entries())
               if (key.row === y)
-                view.setUint16(4 + key.col * 2, this.calibrating && !this.pauseCalibration ? 2 : 1, true);
+                view.setUint16(
+                  4 + key.col * 2,
+                  this.calibrating && !this.pauseCalibration ? 2 : 1,
+                  true,
+                );
           }
           if (x === 0) {
             for (const [i, key] of this.config.keys.entries())
               if (key.row === y) view.setUint16(4 + key.col * 2, 2400 + key.col, true);
           }
           break;
-        case 0x0503:
+        case 0x0503: {
+          const list = x ? this.strip : this.leds;
+          const ready = this.pending.get(x * 256 + y);
+          if (ready && ready.wait-- === 0) {
+            this.pending.delete(x * 256 + y);
+            for (let i = 0; i < 15 && y * 15 + i < list.length; i++)
+              list[y * 15 + i] = Array.from(ready.bytes.slice(4 + i * 4, 8 + i * 4));
+          }
+          this.frame++;
           for (let i = 0; i < 15; i++) {
-            const rec = this.leds[y * 15 + i];
-            if (rec) a.set(rec, 4 + i * 4);
+            const color = list[y * 15 + i];
+            a.set(
+              !color ? [1, 2, this.frame, 255] : color[3] ? color : [1, this.frame, 2, 0],
+              4 + i * 4,
+            );
           }
           break;
+        }
         case 0x0504:
-          for (let i = 0; i < 15; i++) {
-            const idx = y * 15 + i;
-            if (idx < this.leds.length) this.leds[idx] = Array.from(packet.slice(4 + i * 4, 8 + i * 4));
-          }
+          if (!this.ignoreLeds) this.pending.set(x * 256 + y, { wait: 1, bytes: packet.slice() });
           break;
         case 0x0601: {
           const rec = this.advanced.get(x * 32 + y);
@@ -209,13 +256,24 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           break;
         }
         case 0x0501:
-          if (y === 0) a.set([3, 0, 35, 25, 0, 3], 4);
+          a.set(this.colors.get(x * 2 + y) ?? (y === 0 ? [3, 0, 35, 25, 0, 3] : []), 4);
+          break;
+        case 0x0502:
+          this.colors.set(x * 2 + y, packet.slice(4));
           break;
         case 0x0202:
           this.commits.push(x);
           break;
         default:
           throw Error("Unexpected HID request");
+      }
+      if (group === 5 && command === 3 && y === 1) {
+        const stale = new Event("inputreport");
+        const previous = a.slice();
+        previous[3] = 0;
+        stale.reportId = 0;
+        stale.data = new DataView(previous.buffer);
+        queueMicrotask(() => this.dispatchEvent(stale));
       }
       const report = new Event("inputreport");
       report.reportId = 0;

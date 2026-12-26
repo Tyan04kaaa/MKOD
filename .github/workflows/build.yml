@@ -25,6 +25,7 @@ jobs:
             README.md
             PROTOCOL.md
             docs/mkod.png
+            docs/rgb.png
             docs/references.md
             linux/
   web:

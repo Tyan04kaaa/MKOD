@@ -37,15 +37,17 @@
           <div class="guide"></div>
           <div class="orbit"></div>
           <div id="hero"></div>
-          <span aria-hidden="true" class="cross c1">+</span><span aria-hidden="true" class="cross c2">+</span>
-          <span aria-hidden="true" class="cross c3">+</span><span aria-hidden="true" class="cross c4">+</span>
+          <span aria-hidden="true" class="cross c1">+</span
+          ><span aria-hidden="true" class="cross c2">+</span>
+          <span aria-hidden="true" class="cross c3">+</span
+          ><span aria-hidden="true" class="cross c4">+</span>
         </div>
       </div>
       <div class="entry-bottom">
         <span data-icon="keyboard"></span>
         <div id="supported"></div>
         <div class="spacer"></div>
-        <span>MKOD 0.5.0</span>
+        <span>MKOD 0.6.0</span>
       </div>
     </div>
     <div id="editor" hidden>
@@ -70,6 +72,12 @@
           </button>
           <button data-tab="calibrate" data-short="Калибр.">
             <span data-icon="chip"></span>Калибровка
+          </button>
+          <button id="macroOpen" data-short="Макросы" aria-haspopup="dialog">
+            <span data-icon="layers"></span>Макросы
+          </button>
+          <button id="optionsOpen" data-short="Система" aria-haspopup="dialog">
+            <span data-icon="sliders"></span>Устройство
           </button>
           <h3>Библиотека</h3>
           <button data-tab="hub" data-short="Свитчи">
@@ -120,6 +128,7 @@
               </div>
             </section>
             <div class="toolbar" id="toolbar"></div>
+            <section id="brush" hidden aria-label="Кисть"></section>
             <section id="panel" aria-label="Параметры"></section>
           </div>
           <section id="hub" hidden aria-label="Свитч-хаб">

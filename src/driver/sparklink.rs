@@ -1,6 +1,7 @@
 //! Everglide SparkLink v2. See PROTOCOL.md for packet layout and verification.
-use super::{AdvancedSpec, Change, CodeChange, Command, RATES, Transport};
-use crate::{Board, Capabilities, Key, Led, Light, Result, Snapshot, Travel};
+mod extras;
+use super::{AdvancedSpec, Change, CodeChange, Command, RATES, SensorPreset, Transport, curves};
+use crate::{Board, Capabilities, Key, Led, Light, Result, Snapshot, Strip, Travel};
 use serde_json::{Value, json};
 
 type Frame = [u8; 64];
@@ -24,16 +25,18 @@ const VERIFY: &str = "Клавиатура не подтвердила изме�
 #[derive(PartialEq)]
 struct State {
     view: Snapshot,
-    // The UI can match the reported axis ID, but cannot write it or calibration.
+    // Keep the original sensor identity and calibration state for every edit.
     device: Frame,
     sensors: Vec<Frame>,
     palette: Frame,
+    strip_palette: Frame,
 }
 
 pub(super) struct SparkLink<T> {
     board: Board,
     io: T,
     state: Option<State>,
+    macro_cache: Option<(u8, u8, super::MacroSlot)>,
     calibrating: bool,
 }
 
@@ -86,12 +89,44 @@ fn report(bytes: &[u8]) -> Frame {
     out
 }
 
+// SU66 Max acknowledges writes before the new LED page becomes readable.
+// Only reads are retried. Never repeat a write or a flash commit.
+#[cfg(not(target_arch = "wasm32"))]
+async fn settle(ms: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+}
+#[cfg(target_arch = "wasm32")]
+async fn settle(ms: u32) {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = setTimeout)]
+        fn schedule(callback: &js_sys::Function, delay: u32) -> JsValue;
+    }
+    let delay = js_sys::Promise::new(&mut |f, _| {
+        schedule(&f, ms);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(delay).await;
+}
+fn read_led(bytes: &[u8; 4]) -> Led {
+    // In effect mode the device returns the instantaneous animation frame.
+    // Only a live override owns its RGB bytes.
+    let custom = bytes[3] == 0xff;
+    let [b, g, r] = if custom {
+        [bytes[0], bytes[1], bytes[2]]
+    } else {
+        [0; 3]
+    };
+    Led { r, g, b, custom }
+}
+
 impl<T: Transport> SparkLink<T> {
     pub fn new(board: Board, io: T) -> Self {
         Self {
             board,
             io,
             state: None,
+            macro_cache: None,
             calibrating: false,
         }
     }
@@ -121,6 +156,46 @@ impl<T: Transport> SparkLink<T> {
 
     async fn active(&mut self) -> Result<u8> {
         Ok(self.get(&[2, 3, 1]).await?[3])
+    }
+
+    // Read the volatile RGB frame only on request. Never cache this as an override.
+    async fn light_frame(&mut self, area: u8) -> Result<Value> {
+        let view = &self.state.as_ref().ok_or(STALE)?.view;
+        let count = match area {
+            0 if view.capabilities.lighting => view.leds.len(),
+            1 => view.strip.as_ref().ok_or(INVALID)?.leds.len(),
+            _ => return Err(INVALID.into()),
+        };
+        let mut rgb = Vec::with_capacity(count);
+        for page in 0..count.div_ceil(15) {
+            let data = self.get(&[5, 3, area, page as u8]).await?;
+            for [b, g, r, _] in data[4..].as_chunks::<4>().0.iter().take(count - rgb.len()) {
+                rgb.push([*r, *g, *b]);
+            }
+        }
+        Ok(json!(rgb))
+    }
+
+    async fn read_zone(&mut self, area: u8, count: usize) -> Result<(Light, Frame, Vec<Led>)> {
+        let base = lighting(&self.get(&[5, 1, area, 0]).await?);
+        if base.slot >= 8 {
+            return Err("Неизвестная палитра подсветки.".into());
+        }
+        let palette = self.get(&[5, 1, area, 1]).await?;
+        let mut leds = Vec::with_capacity(count);
+        for page in 0..count.div_ceil(15) {
+            let data = self.get(&[5, 3, area, page as u8]).await?;
+            let remaining = count - leds.len();
+            leds.extend(
+                data[4..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(remaining)
+                    .map(read_led),
+            );
+        }
+        Ok((base, palette, leds))
     }
 
     async fn read(&mut self) -> Result<State> {
@@ -163,37 +238,39 @@ impl<T: Transport> SparkLink<T> {
         let hz = RATES.get(rate as usize).copied().unwrap_or(0);
         let step = u16::from(self.get(&[2, 12, 0]).await?[3]).max(1);
         let system_mode = self.get(&[2, 4, 1]).await?[3];
+        let switch_writable = v[3] >= 1 && self.get(&[2, 7, 0]).await.is_ok_and(|f| f[3] == 0);
         let areas = self.get(&[2, 8, 0]).await?;
-        let effects = if areas[3] > 0 && areas[4] == 0 {
-            areas[5]
-        } else {
-            0
+        let shape = |id: u8| {
+            areas[4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(usize::from(areas[3]))
+                .find(|a| a[0] == id)
         };
+        let effects = shape(0).map_or(0, |a| a[1]);
         let capabilities = capabilities(v[3], effects);
         let (light, palette, leds) = if capabilities.lighting {
-            let light = lighting(&self.get(&[5, 1, 0, 0]).await?);
-            if light.slot >= 8 {
-                return Err("Неизвестная палитра подсветки.".into());
-            }
-            let palette = self.get(&[5, 1, 0, 1]).await?;
-            let mut leds = Vec::with_capacity(126);
-            for page in 0..9u8 {
-                let f = self.get(&[5, 3, 0, page]).await?;
-                for i in 0..15 {
-                    let o = 4 + i * 4;
-                    leds.push(Led {
-                        r: f[o + 2],
-                        g: f[o + 1],
-                        b: f[o],
-                        custom: f[o + 3] == 0xff,
-                    });
-                }
-            }
-            leds.truncate(126);
-            (light, palette, leds)
+            self.read_zone(0, 126).await?
         } else {
             (lighting(&[0; 64]), [0; 64], Vec::new())
         };
+        let mut strip_palette = [0; 64];
+        let mut strip = None;
+        if let Some(area) = shape(1)
+            && area[1] > 0
+            && area[2] == 1
+            && (1..=126).contains(&area[3])
+        {
+            let (light, pal, leds) = self.read_zone(1, area[3] as usize).await?;
+            strip_palette = pal;
+            strip = Some(Strip {
+                light,
+                palette: colors(&pal),
+                effects: area[1],
+                leds,
+            });
+        }
         let layout = self.board.layout();
         let mut keys = Vec::with_capacity(layout.len());
         let mut sensors = Vec::with_capacity(layout.len());
@@ -228,6 +305,8 @@ impl<T: Transport> SparkLink<T> {
                     travel: travel(&f),
                     range,
                     axis: Some(word(&f, 21)),
+                    coefficient: Some(word(&f, 25)),
+                    curve: curves::identify(word(&f, 23), word(&f, 25), word(&f, 21)),
                     mappable: code != 0xf101 && pos.original != 0xf101,
                 });
                 sensors.push(f);
@@ -239,6 +318,8 @@ impl<T: Transport> SparkLink<T> {
         let view = Snapshot {
             board: self.board,
             capabilities,
+            switch_writable,
+            strip,
             firmware: version(&device[8..12]),
             protocol: version(&v[2..6]),
             profile,
@@ -259,6 +340,7 @@ impl<T: Transport> SparkLink<T> {
             device,
             sensors,
             palette,
+            strip_palette,
         })
     }
 
@@ -280,7 +362,26 @@ impl<T: Transport> SparkLink<T> {
         {
             return Err("Сначала завершите или отмените калибровку.".into());
         }
+        if !matches!(
+            &cmd,
+            Command::MacroSet { .. } | Command::MacroRead { .. } | Command::Depth
+        ) {
+            self.macro_cache = None;
+        }
         match cmd {
+            Command::LightFrame { area } => return self.light_frame(area).await,
+            Command::OptionsRead => return Ok(json!(self.options().await?)),
+            Command::OptionsSet {
+                profile,
+                before,
+                next,
+            } => return self.set_options(profile, before, next).await,
+            Command::MacroRead { slot } => return self.read_slot(slot).await,
+            Command::MacroSet {
+                profile,
+                slot,
+                data,
+            } => return self.set_slot(profile, slot, data).await,
             Command::Read => {
                 self.state = None;
             }
@@ -326,6 +427,7 @@ impl<T: Transport> SparkLink<T> {
                 light,
                 palette,
                 leds,
+                strip,
             } => {
                 if system.is_some_and(|mode| mode > 1) {
                     return Err(INVALID.into());
@@ -335,7 +437,26 @@ impl<T: Transport> SparkLink<T> {
                     return Err(STALE.into());
                 }
                 // Construct and validate ALL edits before the first write.
-                let edits = plan(&cached, keys, &codes, light, palette, leds.as_deref())?;
+                let mut edits = plan(&cached, keys, &codes, light, palette, leds.as_deref())?;
+                if let Some(next) = strip {
+                    let old = cached.view.strip.as_ref().ok_or(INVALID)?;
+                    if next.effects != old.effects {
+                        return Err(INVALID.into());
+                    }
+                    plan_zone(
+                        &mut edits,
+                        1,
+                        Zone {
+                            light: &old.light,
+                            effects: old.effects,
+                            palette: &cached.strip_palette,
+                            leds: &old.leds,
+                        },
+                        Some(next.light),
+                        Some(next.palette),
+                        Some(&next.leds),
+                    )?;
+                }
                 self.apply(&edits, profile).await?;
                 if let Some(mode) = system
                     && mode != cached.view.system_mode
@@ -654,7 +775,14 @@ impl<T: Transport> SparkLink<T> {
                 if self.active().await? != profile {
                     return Err(STALE.into());
                 }
-                self.send(&edit.write, 2).await?;
+                let mut payload = edit.write;
+                if payload[..2] == [5, 4] && edit.end < 64 {
+                    // A partial page can expose the start of the next zone.
+                    // Preserve its tail without comparing the running animation.
+                    let live = self.get(&edit.check).await?;
+                    payload[edit.end..].copy_from_slice(&live[edit.end..]);
+                }
+                self.send(&payload, 2).await?;
                 self.verify(edit).await?;
                 changed = true;
             }
@@ -675,12 +803,44 @@ impl<T: Transport> SparkLink<T> {
     }
 
     async fn verify(&mut self, edit: &Edit) -> Result<()> {
-        let read = self.get(&edit.check).await?;
         let start = edit.check.len();
-        if read[start..edit.end] != edit.write[start..edit.end] {
-            return Err(VERIFY.into());
+        let led = edit.write[..2] == [5, 4];
+        for ms in [0, 14, 36, 75, 150] {
+            if ms > 0 {
+                settle(ms).await;
+            }
+            let read = self.get(&edit.check).await?;
+            let got = &read[start..edit.end];
+            let want = &edit.write[start..edit.end];
+            if if led {
+                got.as_chunks::<4>().0.iter().map(read_led).eq(want
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(read_led))
+            } else {
+                got == want
+            } {
+                return Ok(());
+            }
+            if !matches!(edit.group, 2 | 3) {
+                break;
+            }
         }
-        Ok(())
+        Err(if led {
+            format!(
+                "Цвет не подтверждён. Зона {}, страница {}.",
+                edit.write[2],
+                edit.write[3] + 1
+            )
+        } else if edit.group == 2 {
+            format!(
+                "Клавиатура не подтвердила параметры датчика в позиции {}, {}.",
+                edit.write[2], edit.write[3]
+            )
+        } else {
+            VERIFY.into()
+        })
     }
 }
 
@@ -782,16 +942,36 @@ struct Edit {
     end: usize,
 }
 
-fn sensor_edit(state: &State, idx: usize, next: Travel) -> Result<Edit> {
+fn sensor_edit(
+    state: &State,
+    idx: usize,
+    next: Travel,
+    preset: Option<SensorPreset>,
+) -> Result<Edit> {
     let key = &state.view.keys[idx];
     let old = key.travel;
-    let limit = key.range;
+    let mut limit = key.range;
     let mut write = report(&[4, 2, key.pos.row, key.pos.col, next.mode]);
-    // Preserve the exact axis ID, calibration state, switch range and coefficient.
+    // Hysteresis edits preserve the entire axis block. The hub may change R and c only.
     write[19..27].copy_from_slice(&state.sensors[idx][19..27]);
+    if let Some(p) = preset {
+        if !state.view.switch_writable
+            || word(&write, 21) < 4096
+            || word(&write, 25) < 4096
+            || !(1000..=5000).contains(&word(&write, 23))
+        {
+            return Err("Эта ревизия не подтвердила поддержку настройки хода свитча.".into());
+        }
+        let coefficient = curves::coefficient(p.curve, p.range, word(&write, 25)).ok_or(INVALID)?;
+        limit = p.range;
+        write[23..25].copy_from_slice(&limit.to_le_bytes());
+        write[25..27].copy_from_slice(&coefficient.to_le_bytes());
+    }
     let distances = |t: Travel| [t.press, t.release, t.first, t.down, t.up, t.top, t.bottom];
     for (i, (value, before)) in distances(next).into_iter().zip(distances(old)).enumerate() {
-        if value != before && (value > limit || (i < 5 && value < state.view.step)) {
+        if (value != before || limit != key.range)
+            && (value > limit || (i < 5 && value < state.view.step))
+        {
             return Err(INVALID.into());
         }
         write[5 + i * 2..7 + i * 2].copy_from_slice(&value.to_le_bytes());
@@ -842,8 +1022,11 @@ fn plan(
             return Err(INVALID.into());
         }
         used[idx] = true;
-        if change.travel != key.travel {
-            edits.push(sensor_edit(state, idx, change.travel)?);
+        if change.travel != key.travel || change.preset.is_some() {
+            let edit = sensor_edit(state, idx, change.travel, change.preset)?;
+            if edit.write[4..27] != state.sensors[idx][4..27] {
+                edits.push(edit);
+            }
         }
         if change.code != key.code {
             used_codes.insert((0, idx));
@@ -890,63 +1073,76 @@ fn plan(
             });
         }
     }
+    plan_zone(
+        &mut edits,
+        0,
+        Zone {
+            light: &view.light,
+            effects: view.effects,
+            palette: &state.palette,
+            leds: &view.leds,
+        },
+        light,
+        palette,
+        leds,
+    )?;
+    Ok(edits)
+}
+struct Zone<'a> {
+    light: &'a Light,
+    effects: u8,
+    palette: &'a Frame,
+    leds: &'a [Led],
+}
+fn plan_zone(
+    edits: &mut Vec<Edit>,
+    area: u8,
+    zone: Zone<'_>,
+    light: Option<Light>,
+    palette: Option<[[u8; 3]; 8]>,
+    leds: Option<&[Led]>,
+) -> Result<()> {
     if let Some(want) = leds {
-        if want.len() != 126 || view.leds.len() != 126 {
+        if want.len() != zone.leds.len() || want.is_empty() {
             return Err(INVALID.into());
         }
-        for page in 0..9usize {
-            let mut data = vec![5u8, 4, 0, page as u8];
-            let mut differs = false;
-            for i in 0..15usize {
-                let idx = page * 15 + i;
-                let led = want.get(idx).copied().unwrap_or(Led {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    custom: false,
-                });
-                let cur = view.leds.get(idx).copied().unwrap_or(Led {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    custom: false,
-                });
-                if led != cur {
-                    differs = true;
-                }
-                data.extend_from_slice(&[led.b, led.g, led.r, if led.custom { 0xff } else { 0 }]);
+        for (index, (rows, old)) in want.chunks(15).zip(zone.leds.chunks(15)).enumerate() {
+            if rows == old {
+                continue;
             }
-            if differs {
-                let mut frame = [0u8; 64];
-                frame.copy_from_slice(&data);
-                edits.push(Edit {
-                    group: 3,
-                    write: frame,
-                    check: vec![5, 3, 0, page as u8],
-                    end: 64,
-                });
+            let page = index as u8;
+            let mut write = report(&[5, 4, area, page]);
+            for (data, led) in write[4..].as_chunks_mut::<4>().0.iter_mut().zip(rows) {
+                data.copy_from_slice(&[led.b, led.g, led.r, if led.custom { 255 } else { 0 }]);
             }
+            edits.push(Edit {
+                group: 3,
+                write,
+                check: vec![5, 3, area, page],
+                end: 4 + rows.len() * 4,
+            });
         }
     }
-    if let Some(rgb) = palette.filter(|p| p != &view.palette) {
-        if rgb[0] != view.palette[0] || view.effects == 0 {
+    let old = colors(zone.palette);
+    if let Some(rgb) = palette.filter(|p| p != &old) {
+        if rgb[0] != old[0] || zone.effects == 0 {
             return Err(INVALID.into());
         }
-        let mut write = report(&[5, 2, 0, 1]);
-        write[4..36].copy_from_slice(&state.palette[4..36]);
+        let mut write = report(&[5, 2, area, 1]);
+        write[4..36].copy_from_slice(&zone.palette[4..36]);
         for (i, [r, g, b]) in rgb.into_iter().enumerate() {
             write[4 + i * 4..7 + i * 4].copy_from_slice(&[b, g, r]);
         }
         edits.push(Edit {
             group: 3,
             write,
-            check: vec![5, 1, 0, 1],
+            check: vec![5, 1, area, 1],
             end: 36,
         });
     }
-    if let Some(l) = light.filter(|l| l != &view.light) {
+    if let Some(l) = light.filter(|l| l != zone.light) {
         if l.power > 3
-            || l.effect >= view.effects
+            || l.effect >= zone.effects
             || l.brightness > 100
             || l.speed > 100
             || l.direction > 1
@@ -959,7 +1155,7 @@ fn plan(
             write: report(&[
                 5,
                 2,
-                0,
+                area,
                 0,
                 l.power,
                 l.effect,
@@ -968,9 +1164,9 @@ fn plan(
                 l.direction,
                 l.slot,
             ]),
-            check: vec![5, 1, 0, 0],
+            check: vec![5, 1, area, 0],
             end: 10,
         });
     }
-    Ok(edits)
+    Ok(())
 }

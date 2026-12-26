@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for f in index.html app.js art.js geometry.js glb.js keycodes.js switches.js bridge.js icons.js style.css mkod.js mkod_bg.wasm mkod.svg manrope.woff2 manrope-ru.woff2 OFL.txt; do
+          for f in index.html app.js library.js art.js geometry.js glb.js keycodes.js switches.js bridge.js icons.js style.css mkod.js mkod_bg.wasm mkod.svg manrope.woff2 manrope-ru.woff2 OFL.txt; do
             url="${SITE}${f}"
             if [[ "$f" == index.html ]]; then url="$SITE"; fi
             mime=$(curl -fsSL --proto '=https' --retry 3 --max-time 20 -w '%{content_type}' "$url" -o "dist/$f")

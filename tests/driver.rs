@@ -192,6 +192,7 @@ impl Transport for Stub {
             [2, 5, 1, ..] => a[3] = dev.rate,
             [2, 5, 2, value, ..] => dev.rate = value,
             [2, 12, 0, ..] => a[3] = 1,
+            [2, 7, 0, ..] => (),
             [2, 8, 0, ..] => {
                 a[3] = u8::from(dev.effects > 0);
                 a[5] = dev.effects;
@@ -502,4 +503,49 @@ fn polling_rate_only_once_and_only_if_advertised() {
     assert!(run(&mut s, json!({"op":"rate","hz":1000})).is_err());
     assert_eq!(writes(&d).len(), 1);
     assert_eq!(run(&mut s, json!({"op":"read"})).unwrap()["hz"], 2000);
+}
+
+#[test]
+fn yaoguang_moves_the_controller_limit_without_changing_sensor_identity() {
+    let (mut session, io) = fixture(MODELS[0]);
+    let first = run(&mut session, json!({"op":"read"})).unwrap();
+    assert_eq!(first["switch_writable"], true);
+    let old = io.0.borrow().sensors[&(2, 2)];
+    let mut only_preset = change();
+    let w = first["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["row"] == 2 && k["col"] == 2)
+        .unwrap();
+    only_preset["travel"] = w["travel"].clone();
+    only_preset["preset"] = json!({"curve":14608,"range":3200});
+    let after = run(&mut session, apply(json!([only_preset]))).unwrap();
+    assert_eq!(
+        after["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|k| k["range"] == 3200 && k["coefficient"] == 18432)
+            .count(),
+        1
+    );
+    let real = io.0.borrow().sensors[&(2, 2)];
+    assert_eq!(old[4..23], real[4..23]);
+    assert_eq!(real[23..25], 3200u16.to_le_bytes());
+    assert_eq!(real[25..27], 18432u16.to_le_bytes());
+    assert_eq!(writes(&io).len(), 2);
+    assert_eq!(writes(&io)[1][..3], [2, 2, 2]);
+}
+
+#[test]
+fn rejects_unknown_curves_before_sending_any_part_of_a_batch() {
+    for (curve, range) in [(14608, 3500), (65535, 3200), (0, 1120)] {
+        let (mut session, io) = fixture(MODELS[0]);
+        run(&mut session, json!({"op":"read"})).unwrap();
+        let mut item = change();
+        item["preset"] = json!({"curve":curve,"range":range});
+        assert!(run(&mut session, apply(json!([item]))).is_err());
+        assert!(writes(&io).is_empty());
+    }
 }

@@ -155,6 +155,7 @@ impl<T: Transport> Sayo<T> {
                 codes,
                 system,
                 leds,
+                strip: None,
             } => {
                 if !codes.is_empty() || system.is_some() || leds.is_some() {
                     return Err(UNSUPPORTED.into());
@@ -168,7 +169,8 @@ impl<T: Transport> Sayo<T> {
                 for change in keys {
                     let i = usize::from(change.col);
                     let key = old.view.keys.get(i).ok_or(UNSUPPORTED)?;
-                    if change.row != 0
+                    if change.preset.is_some()
+                        || change.row != 0
                         || seen[i]
                         || !key.mappable
                         || change.travel != key.travel

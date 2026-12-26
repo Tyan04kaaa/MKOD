@@ -46,6 +46,8 @@ pub struct Key {
     pub travel: Travel,
     pub range: u16,
     pub axis: Option<u16>,
+    pub coefficient: Option<u16>,
+    pub curve: Option<u16>,
     pub mappable: bool,
 }
 
@@ -71,6 +73,15 @@ pub struct Led {
     pub custom: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Strip {
+    pub light: Light,
+    pub effects: u8,
+    pub palette: [[u8; 3]; 8],
+    pub leds: Vec<Led>,
+}
+
 /// The editor consumes capabilities, never a hard-coded list of brands or
 /// firmware versions. Drivers can narrow the set after reading a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -89,6 +100,8 @@ pub struct Capabilities {
 pub struct Snapshot {
     pub board: Board,
     pub capabilities: Capabilities,
+    pub switch_writable: bool,
+    pub strip: Option<Strip>,
     pub firmware: String,
     pub protocol: String,
     pub profile: u8,
@@ -120,6 +133,8 @@ pub fn preview(board: Board) -> Snapshot {
                 code: pos.original,
                 range: if sayo { 4000 } else { 3390 },
                 axis: if sayo { None } else { Some(12464) },
+                coefficient: (!sayo).then_some(20100),
+                curve: None,
                 mappable: pos.original != 0xf101,
                 travel: Travel {
                     mode: u8::from(wasd),
@@ -138,6 +153,37 @@ pub fn preview(board: Board) -> Snapshot {
     Snapshot {
         board,
         capabilities: driver::preview_capabilities(board.protocol),
+        switch_writable: !sayo,
+        strip: (!sayo && board.product_id == 0x3009).then(|| Strip {
+            effects: 5,
+            light: Light {
+                power: 1,
+                effect: 1,
+                brightness: 80,
+                speed: 80,
+                direction: 0,
+                slot: 0,
+            },
+            palette: [
+                [0, 0, 0],
+                [255, 0, 0],
+                [0, 255, 0],
+                [255, 255, 0],
+                [0, 0, 255],
+                [255, 0, 255],
+                [0, 255, 255],
+                [255, 255, 255],
+            ],
+            leds: vec![
+                Led {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    custom: false
+                };
+                38
+            ],
+        }),
         firmware: String::new(),
         protocol: String::new(),
         hz: if sayo { 0 } else { 8000 },
