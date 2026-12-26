@@ -1,5 +1,5 @@
-import { switchMesh } from "./geometry.js?v=f94f9fd6bfd2";
-import { switches, fallback } from "./switches.js?v=f94f9fd6bfd2";
+import { switchMesh } from "./geometry.js?v=eed8bfd707dc";
+import { switches, fallback } from "./switches.js?v=eed8bfd707dc";
 
 // One drawing context for the whole hub. Each card retains a single frame.
 // No animation loop runs while the viewer is at rest.
@@ -24,7 +24,7 @@ void main() {
   vec3 p=xyz;
   p.y=p.y*offset.x+offset.y;
   eye=rotateView(p);
-  gl_Position=vec4(eye.xy*scale,-eye.z/48.,1.);
+  gl_Position=vec4(eye.xy*scale,-eye.z/(offset.w>0.?512.:48.),1.);
 }`;
 const fragment = `#version 300 es
 precision highp float;
@@ -59,6 +59,13 @@ void main(){
   base+=vec3(.81,.93,1.)*(.026+.07*max(-N.x,0.)+f*.24+reflection*(.16+glass*.66));
   float steel=.19+.92*lamp(R,vec3(-.25,.78,.24),3.)+.55*abs(R.y)+strip;
   base=mix(base,hue*steel+vec3(reflection*.52),metal);
+  if(offset.w>0.){
+    // Studio softbox with a dark side wall. Preserve neutral black anodising.
+    vec3 lampDir=normalize(vec3(-.36,.82,.49));
+    float diffuse=.49+.53*max(dot(N,lampDir),0.)+.19*max(N.z,0.);
+    float gloss=.035*lamp(R,vec3(-.3,.8,.7),8.)+.15*lamp(R,vec3(-.2,.9,-.3),19.);
+    base=hue*diffuse*(.79+.21*smoothstep(9.,18.,local.y)) + vec3(.88,.93,1.)*(gloss+.082*f);
+  }
   color=vec4(base,min(1.,pigment.a+glass*(.38*f+.25*reflection)));
 }`;
 function init() {
@@ -109,6 +116,7 @@ function init() {
 }
 const rgb = (color) => [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16) / 255);
 function placement(part, v) {
+  if (v.board) return [1, -9, 0];
   const travel = (v.sw.travel / 1000) * v.press * (1 - v.split);
   const lift = v.split;
   const group = part.group;
@@ -141,7 +149,7 @@ function renderGPU(parts, view, ctx, W, H, scale, rotation) {
   for (const p of ordered) {
     gl.bufferData(gl.ARRAY_BUFFER, p.vertices, gl.STREAM_DRAW);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, p.indices, gl.STREAM_DRAW);
-    gl.uniform4f(uniforms.offset, ...placement(p, view), 0);
+    gl.uniform4f(uniforms.offset, ...placement(p, view), view.board ? 1 : 0);
     gl.uniform4f(uniforms.pigment, ...p.rgb, p.opacity);
     gl.uniform1f(uniforms.metal, p.metal);
     if (p.opacity < 1) {
@@ -230,7 +238,7 @@ export function drawModel(canvas, view, compact = false) {
     H = canvas.height;
   let scale = zoom * Math.min(W / 23.2, H / (21.3 + split * 12.4));
   ctx.clearRect(0, 0, W, H);
-  const mesh = (view.mesh ??= switchMesh(sw, compact).map((p) => ({
+  const mesh = (view.mesh ??= (view.board || switchMesh(sw, compact)).map((p) => ({
     ...p,
     vertices: Float32Array.from(p.vertices),
     indices: Uint16Array.from(p.indices),
@@ -255,6 +263,7 @@ export function drawModel(canvas, view, compact = false) {
     }
     scale = Math.min(scale, (W * 0.48) / right, (H * 0.48) / top);
   }
+  if (view.board) view.scale = scale = view.fixedScale || scale;
   if (gl) renderGPU(mesh, view, ctx, W, H, scale, rotation);
   else renderCPU(mesh, view, ctx, W, H, scale, rotation);
   canvas.dataset.render = gl ? "webgl2" : "software";

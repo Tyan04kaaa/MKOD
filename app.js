@@ -1,10 +1,18 @@
-import { macroEditor, packProfile, unpackProfile } from "./library.js?v=f94f9fd6bfd2";
-import * as bridge from "./bridge.js?v=f94f9fd6bfd2";
-import { icon } from "./icons.js?v=f94f9fd6bfd2";
-import { encodeGLB, modelFileName } from "./glb.js?v=f94f9fd6bfd2";
-import { switchArt } from "./art.js?v=f94f9fd6bfd2";
-import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=f94f9fd6bfd2";
-import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=f94f9fd6bfd2";
+import {
+  showBoard,
+  layoutScene,
+  renderScene,
+  positions,
+  diodeMarkup,
+  stripMarkup,
+} from "./boards.js?v=eed8bfd707dc";
+import { macroEditor, packProfile, unpackProfile } from "./library.js?v=eed8bfd707dc";
+import * as bridge from "./bridge.js?v=eed8bfd707dc";
+import { icon } from "./icons.js?v=eed8bfd707dc";
+import { encodeGLB, modelFileName } from "./glb.js?v=eed8bfd707dc";
+import { switchArt } from "./art.js?v=eed8bfd707dc";
+import { switches, fallback, hubProfile, presetTravel } from "./switches.js?v=eed8bfd707dc";
+import { KEYCODE_GROUPS, keyLabel, keyTitle, keyCodeOptions } from "./keycodes.js?v=eed8bfd707dc";
 
 const $ = (selector) => document.querySelector(selector);
 const all = (selector) => [...document.querySelectorAll(selector)];
@@ -111,6 +119,7 @@ let tab = "travel",
   peak = 0,
   drag = null,
   customLayer = 0,
+  lightLayer = 0,
   systemTab = "win",
   linuxLayers = null,
   advancedRecords = null,
@@ -133,7 +142,60 @@ const isHardware = () => online && !locked;
 // independently of USB names and product IDs reused by other manufacturers.
 const deviceSet = () => devices.map((d) => d.id).join(",");
 const modelId = (b) => [b.vendorId, b.productId, b.usagePage, b.usage, b.boardId].join(".");
-const demoStorage = () => (bridge.desktop ? sessionStorage : localStorage);
+const demoStorage = () => bridge.storage;
+window.addEventListener("storageError", (e) => notify(e.detail, true));
+// A USB speed change may move an O3C from FF11 to FF12. The logical
+// profile is keyed by model and slot, not by this transient interface.
+const profileID = (b) => [b.vendorId, b.productId, b.boardId].join(".");
+const localKey = (s) => "mkod.profile." + profileID(s.board) + "." + s.profile;
+const profileNames = (b) => "mkod.names." + profileID(b);
+function remember(state, replace = true) {
+  if (state.pad?.readOnly) return;
+  try {
+    if (replace || !bridge.storage.getItem(localKey(state)))
+      bridge.storage.setItem(localKey(state), JSON.stringify(packProfile(state)));
+  } catch {
+    notify("Не удалось сохранить профиль на этом компьютере.", true);
+  }
+}
+function loadLocal(manual = false) {
+  try {
+    const raw = JSON.parse(bridge.storage.getItem(localKey(saved)));
+    if (!raw) {
+      if (manual) notify("У этого профиля пока нет сохранённой копии.");
+      return;
+    }
+    draft = unpackProfile(raw, saved, byId, KEYCODE_GROUPS);
+    systemTab = draft.system_mode === 1 ? "mac" : "win";
+    render();
+    if (changed()) notify("Восстановлены настройки профиля. Проверьте их и нажмите «Применить».");
+    else if (manual) notify("Профиль совпадает с настройками устройства.");
+  } catch (e) {
+    notify("Сохранённые параметры несовместимы. " + errorText(e), true);
+  }
+}
+const hasOptions = (s) =>
+  !s.pad &&
+  (+s.protocol.split(".")[1] >= 3 ||
+    (s.protocol.startsWith("1.2.") && +s.protocol.split(".")[2] >= 1));
+async function readTuning(s) {
+  if (hasOptions(s))
+    try {
+      s.tuning = await bridge.run({ op: "optionsRead" });
+    } catch {}
+}
+async function selectSlot(profile) {
+  if (!online) return useDemo(draft.board, profile);
+  const old = structuredClone(saved);
+  await readTuning(old);
+  remember(old, false);
+  const state = await bridge.run(isSayo() ? { op: "read" } : { op: "switch", profile });
+  if (state.pad) state.profile = profile;
+  await readTuning(state);
+  load(state, true);
+  if (!state.pad?.readOnly) loadLocal();
+}
+
 const demoKey = (board, p) => "mkod.v2." + modelId(board) + "." + p;
 const setText = (sel, text) => {
   $(sel).textContent = text;
@@ -223,8 +285,8 @@ async function working(fn, mayWrite = false) {
         // Keep failed strokes only for LEDs still in their original state.
         // Never automatically resend a command or overwrite a concurrent edit.
         if (mayWrite && state.profile === before.profile) {
-          for (const area of [null, "strip"]) {
-            const zone = (s) => (area ? s[area] : s);
+          for (const area of [null, "strip", "lower"]) {
+            const zone = (s) => (area === "lower" ? { leds: s.lower } : area ? s[area] : s);
             zone(draft)?.leds?.forEach((led, i) => {
               const wanted = zone(pending)?.leds?.[i];
               if (wanted && equal(led, zone(before)?.leds?.[i]) && !equal(led, wanted))
@@ -264,7 +326,30 @@ async function working(fn, mayWrite = false) {
 }
 function load(state, real, keepSelection = false, source = null) {
   resetBrush();
+  if (!keepSelection || !state.pad?.fnLeds?.length) lightLayer = 0;
   if (!keepSelection || !state.strip) lightArea = 0;
+  if (!keepSelection || !state.lower) paintBank = "both";
+  if (real && state.pad) {
+    if (keepSelection && saved?.pad) state.profile = saved.profile;
+    try {
+      const names = JSON.parse(bridge.storage.getItem(profileNames(state.board)));
+      if (
+        Array.isArray(names) &&
+        names.length === state.profiles.length &&
+        names.every((n) => typeof n === "string")
+      )
+        state.profiles = names;
+    } catch {}
+  }
+  if (
+    real &&
+    keepSelection &&
+    saved?.profile === state.profile &&
+    !state.tuning &&
+    saved.tuning &&
+    modelId(state.board) === modelId(saved.board)
+  )
+    state.tuning = structuredClone(saved.tuning);
   if (real) restorePresets(state, source);
   $("#entry").hidden = true;
   $("#editor").hidden = false;
@@ -295,7 +380,7 @@ function load(state, real, keepSelection = false, source = null) {
   render();
 }
 function useDemo(board, profile = 0) {
-  const state = structuredClone(catalog.find((x) => modelId(x.board) === modelId(board)));
+  let state = structuredClone(catalog.find((x) => modelId(x.board) === modelId(board)));
   state.profile = profile;
   try {
     const storage = demoStorage();
@@ -303,74 +388,16 @@ function useDemo(board, profile = 0) {
       storage.getItem(demoKey(board, profile)) ??
         storage.getItem("mkod.v1." + board.productId + "." + profile),
     );
-    // Coordinates and model identity always come from the Rust catalog.
-    const byte = (v) => Number.isInteger(v) && v >= 0 && v <= 255;
-    const u16 = (v) => Number.isInteger(v) && v >= 0 && v <= 65535;
-    const values = (source, sample) => Object.keys(sample).every((n) => byte(source[n]));
-    if (
-      data &&
-      data.keys.length === state.keys.length &&
-      modelId(data.board) === modelId(board) &&
-      values(data.light, state.light) &&
-      data.light.slot < 8 &&
-      data.palette.length === 8 &&
-      data.palette.every((c) => c.length === 3 && c.every(byte)) &&
-      data.keys.every(
-        (k) =>
-          Number.isInteger(k.code) &&
-          Object.keys(state.keys[0].travel).every((n) => Number.isInteger(k.travel[n])),
-      )
-    ) {
-      state.keys.forEach((k, i) => {
-        k.code = data.keys[i].code;
-        k.travel = data.keys[i].travel;
-        if (byId.has(data.keys[i].preset)) {
-          k.preset = data.keys[i].preset;
-          k.range = byId.get(k.preset).travel;
-        }
-      });
-      if (
-        Array.isArray(data.layers) &&
-        data.layers.length === 4 &&
-        data.layers.every((l) => l.length === state.keys.length && l.every(u16))
-      )
-        state.layers = structuredClone(data.layers);
-      if (
-        Array.isArray(data.leds) &&
-        data.leds.length === state.leds.length &&
-        data.leds.every(
-          (l) => l && byte(l.r) && byte(l.g) && byte(l.b) && typeof l.custom === "boolean",
-        )
-      )
-        state.leds = structuredClone(data.leds);
-      if (data.system_mode === 0 || data.system_mode === 1) state.system_mode = data.system_mode;
-      if (
-        Array.isArray(data.profiles) &&
-        data.profiles.length === state.profiles.length &&
-        data.profiles.every((n) => typeof n === "string")
-      )
-        state.profiles = [...data.profiles];
-      if (
-        state.strip &&
-        data.strip &&
-        data.strip.effects === state.strip.effects &&
-        values(data.strip.light, state.strip.light) &&
-        data.strip.light.slot < 8 &&
-        data.strip.palette.length === 8 &&
-        data.strip.palette.every((c) => c.length === 3 && c.every(byte)) &&
-        data.strip.leds.length === state.strip.leds.length &&
-        data.strip.leds.every(
-          (l) => l && byte(l.r) && byte(l.g) && byte(l.b) && typeof l.custom === "boolean",
-        )
-      )
-        state.strip = data.strip;
-      state.palette = data.palette;
-      state.light = data.light;
-      if (state.rates.includes(data.hz)) state.hz = data.hz;
-    }
-  } catch {}
+    if (data)
+      state = unpackProfile(data.format ? data : packProfile(data), state, byId, KEYCODE_GROUPS);
+  } catch {
+    notify("Не удалось восстановить сохранённый демопрофиль.", true);
+  }
   try {
-    const names = JSON.parse(demoStorage().getItem("mkod.names." + modelId(board)));
+    const names = JSON.parse(
+      demoStorage().getItem("mkod.names.demo." + modelId(board)) ??
+        demoStorage().getItem("mkod.names." + modelId(board)),
+    );
     if (names && typeof names === "object")
       state.profiles = state.profiles.map((name, i) =>
         typeof names[i] === "string" ? names[i] : name,
@@ -451,18 +478,50 @@ function connectDevice(choice) {
         if (!draft) feedback("Выбор отменён. Нажмите «Подключить», чтобы повторить.");
         return;
       }
+      await readTuning(data);
       load(data, true);
       $("#toast").hidden = true;
+      if (data.pad?.readOnly)
+        notify(
+          "O3C · код " + hex(data.pad.model) + ". USB и раскладка совпали, доступно только чтение.",
+          true,
+        );
       rescan = true;
     }),
+  );
+}
+function performanceNote() {
+  const rate = Math.max(0, ...draft.rates);
+  const period = rate ? (1000 / rate).toLocaleString("ru", { maximumFractionDigits: 3 }) : null;
+  const chip = draft.pad?.cpu
+    ? (draft.pad.cpu / 1e6).toLocaleString("ru") + " МГц"
+    : "управляет прошивка";
+  return `<div class="timing"><div>USB <b>${rate ? rate + " Гц" : "—"}</b></div><div>Интервал <b>${period ? period + " мс" : "—"}</b></div><div>MCU <b>${chip}</b></div></div>
+    <p class="tool-note">Показан кратчайший интервал USB. Полная задержка ввода зависит от датчика и системы. Частоту сканирования и тактирование MCU задаёт прошивка.</p>`;
+}
+function fastest() {
+  if (draft.rates.length) draft.hz = Math.max(...draft.rates);
+  if (draft.pad?.options) {
+    for (const key of ["pressDelay", "releaseDelay"])
+      if (draft.pad.limits[key]) draft.pad.options[key] = 0;
+  }
+  close();
+  render();
+  notify(
+    changed()
+      ? "Проверьте настройки и нажмите «" + (online ? "Применить" : "Сохранить") + "»."
+      : "Уже выбраны самые быстрые доступные настройки.",
   );
 }
 function chooseRate() {
   if (locked || busy || !draft.rates.length) return;
   if (changed()) return notify("Сначала сохраните или отмените правки профиля.", true);
   dialog(
-    "Частота опроса",
-    `<p>${online ? "При смене частоты клавиатура может на несколько секунд отключиться от USB. MKOD проверит новое значение после подключения." : "Пробный режим. Частота изменится только в демопрофиле."}</p>` +
+    "Скорость ввода",
+    performanceNote() +
+      `<button id="fastest" class="option primary">${icon("pulse")}Минимальная задержка <small>${Math.max(...draft.rates)} Гц</small></button>
+    ${draft.pad?.options ? "<p>Также убирает доступные задержки нажатия и отпускания.</p>" : ""}` +
+      `<p>${online ? "При смене частоты клавиатура может на несколько секунд отключиться от USB. MKOD проверит новое значение после подключения." : "Пробный режим. Частота изменится только в демопрофиле."}</p>` +
       draft.rates
         .map(
           (hz) =>
@@ -470,6 +529,7 @@ function chooseRate() {
         )
         .join(""),
   );
+  $("#fastest").onclick = fastest;
   all("[data-hz]").forEach(
     (button) =>
       (button.onclick = () => {
@@ -492,41 +552,45 @@ function chooseRate() {
 }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function setRate(hz) {
-  return working(async () => {
-    const same = (d) => modelId(d.board) === modelId(draft.board);
-    const current = (await bridge.list()).filter(same);
-    if (current.length !== 1 || current[0].id !== bridge.activeId) {
-      notify("Для смены частоты оставьте подключённой одну клавиатуру этой модели.", true);
-      return;
-    }
-    changingRate = true;
-    try {
-      await bridge.run({ op: "rate", hz });
-      await bridge.disconnect();
-      await delay(950);
-      for (let i = 0; i < 10; i++) {
-        const found = (await bridge.list()).filter(same);
-        if (found.length > 1) break;
-        if (found.length === 1) {
-          let state;
-          try {
-            state = await bridge.connect(found[0]);
-          } catch {
-            break;
-          }
-          load(state, true, true);
-          rescan = true;
-          if (state.hz === hz) notify("Частота подтверждена · " + hz + " Гц");
-          else notify("Изменение не подтверждено. Клавиатура сообщает " + state.hz + " Гц.", true);
-          return;
+  return working(() => writeRate(hz), true);
+}
+async function writeRate(hz) {
+  const same = (d) => profileID(d.board) === profileID(draft.board);
+  const current = (await bridge.list()).filter(same);
+  if (current.length !== 1 || current[0].id !== bridge.activeId) {
+    notify("Для смены частоты оставьте подключённой одну клавиатуру этой модели.", true);
+    return;
+  }
+  changingRate = true;
+  try {
+    await bridge.run({ op: "rate", hz });
+    await bridge.disconnect();
+    await delay(950);
+    for (let i = 0; i < 10; i++) {
+      const found = (await bridge.list()).filter(same);
+      if (found.length > 1) break;
+      if (found.length === 1) {
+        let state;
+        try {
+          state = await bridge.connect(found[0]);
+        } catch {
+          break;
         }
-        await delay(650);
+        await readTuning(state);
+        load(state, true, true);
+        rescan = true;
+        if (state.hz === hz) {
+          remember(saved);
+          notify("Частота подтверждена · " + hz + " Гц");
+        } else notify("Изменение не подтверждено. Клавиатура сообщает " + state.hz + " Гц.", true);
+        return;
       }
-      throw Error("Не удалось проверить частоту. Заново выберите клавиатуру в меню устройств.");
-    } finally {
-      changingRate = false;
+      await delay(650);
     }
-  }, true);
+    throw Error("Не удалось проверить частоту. Заново выберите клавиатуру в меню устройств.");
+  } finally {
+    changingRate = false;
+  }
 }
 
 function deviceLabel(device) {
@@ -572,7 +636,7 @@ function chooseDevice(demoOnly = false) {
     .join("");
   dialog(
     demoOnly ? "Деморежим" : "Клавиатура",
-    `${demoOnly ? "" : '<div id="usb"></div><h3>Деморежим</h3>'}${options}<p>${bridge.desktop ? "Демопрофили доступны до закрытия окна." : "В деморежиме изменения сохраняются только в этом браузере."}</p>`,
+    `${demoOnly ? "" : '<div id="usb"></div><h3>Деморежим</h3>'}${options}<p>${bridge.desktop ? "Демопрофили сохраняются на компьютере." : "В деморежиме изменения сохраняются только в этом браузере."}</p>`,
   );
   all("[data-demo]").forEach((btn) => (btn.onclick = () => demo(catalog[+btn.dataset.demo].board)));
   if (!demoOnly) {
@@ -644,7 +708,9 @@ async function importProfile(file) {
       (n, l, j) => n + l.filter((v, i) => v !== saved.layers[j][i]).length,
       0,
     );
-    const colors = ["leds", "palette", "light", "strip"].some((k) => !equal(next[k], saved[k]));
+    const colors =
+      !equal(next.pad?.fnLeds, saved.pad?.fnLeds) ||
+      ["lower", "leds", "palette", "light", "strip"].some((k) => !equal(next[k], saved[k]));
     confirmAction(
       "Загрузить профиль в редактор?",
       `${draft.board.name} · Изменено клавиш ${num}, назначений ${changes}${colors ? ", включая изменения подсветки" : ""}. ${changed() ? "Несохранённые правки будут заменены. " : ""}Проверьте назначения и модели свитчей перед сохранением.`,
@@ -670,17 +736,72 @@ async function importProfile(file) {
   }
 }
 
+function padSettings() {
+  const { options, limits, analog, cpu, adc, readOnly, model } = draft.pad;
+  const controls = options
+    ? [
+        ["pressDelay", "Задержка нажатия"],
+        ["releaseDelay", "Задержка отпускания"],
+        ["screen", "Сон экрана"],
+        ["samples", "Мультисэмплинг"],
+        ["dim", "Затемнение LED"],
+        ["off", "Отключение LED"],
+        ["disableLed", "Выключить диоды"],
+        ["noBottom", "Отключить нижнюю мёртвую зону"],
+      ].filter(([key]) => limits[key])
+    : [];
+  dialog(
+    "SayoDevice O3C",
+    `<p>Модель ${hex(model)} · ${online ? "v" + draft.firmware : "Демо"} · ${analog ? "Analog Key " + (analog === 20 ? "v1" : "v2") : "Базовые назначения"}</p>
+    ${performanceNote()}
+    ${cpu && adc.some(Boolean) ? `<p>Частоты АЦП · ${adc.map((a) => (a / 1e6).toLocaleString("ru") + " МГц").join(" / ")}</p>` : ""}
+    ${readOnly ? "<p>Код модели не подтверждён. Запись заблокирована.</p>" : ""}
+    <form id="padForm"><div class="preset-fields">${controls
+      .map(
+        ([key, name]) => `<label>${name}
+    ${
+      typeof options[key] === "boolean"
+        ? `<input type="checkbox" data-pad="${key}" ${options[key] ? "checked" : ""}>`
+        : `<input type="number" min="0" max="${limits[key]}" required step="1" data-pad="${key}" value="${options[key]}">`
+    }</label>`,
+      )
+      .join("")}</div>
+    <p class="tool-note">${controls.length ? "Значения приведены в единицах прошивки. Доступные пределы считываются с устройства." : "Эта ревизия не сообщила доступные параметры устройства."}</p>
+    <div class="dialog-buttons">
+    ${!readOnly && (draft.rates.length || limits?.pressDelay || limits?.releaseDelay) ? '<button type="button" id="padFast">Минимальная задержка</button>' : ""}
+    ${!readOnly && controls.length ? '<button class="primary" type="submit">В редактор</button>' : ""}
+    </div></form>`,
+  );
+  const form = $("#padForm");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (readOnly || !form.reportValidity()) return;
+    for (const el of all("[data-pad]"))
+      options[el.dataset.pad] = el.type === "checkbox" ? el.checked : el.valueAsNumber;
+    close();
+    render();
+  };
+  if (readOnly) for (const el of all("[data-pad]")) el.disabled = true;
+  if ($("#padFast"))
+    $("#padFast").onclick = () => {
+      if (form.reportValidity()) {
+        form.requestSubmit();
+        fastest();
+      }
+    };
+}
 function openOptions() {
-  const store = "mkod.options." + modelId(draft.board);
+  if (isSayo()) return padSettings();
+  const store = "mkod.options." + modelId(draft.board) + "." + draft.profile;
   working(async () => {
     const before = online
       ? await bridge.run({ op: "optionsRead" })
-      : JSON.parse(demoStorage().getItem(store)) || { sleep: 5, shake: true };
+      : draft.tuning || JSON.parse(demoStorage().getItem(store)) || { sleep: 5, shake: true };
     let shake = before.shake;
     dialog(
       "Настройки устройства",
       `<div class="preset-fields"><label>Сон подсветки, мин<input type="number" min="0" max="120" value="${before.sleep}" id="sleepTime"></label></div>
-      <p class="tool-note">Ноль отключает таймер. Настройка действует на все профили.</p>
+      <p class="tool-note">Ноль отключает таймер. MKOD запомнит общие параметры платы для текущего профиля.</p>
       <label class="option">Фильтр дрожания ${switchButton("shake", shake, "Фильтр дрожания")}</label>
       <p>Снижает вероятность повторных срабатываний при небольших колебаниях клавиши.</p>
       <div class="dialog-buttons"><button class="primary" disabled id="optionsSave">${online ? "Записать" : "Сохранить"}</button></div>`,
@@ -705,6 +826,14 @@ function openOptions() {
       working(async () => {
         if (online) await bridge.run({ op: "optionsSet", before, next, profile: draft.profile });
         else demoStorage().setItem(store, JSON.stringify(next));
+        saved.tuning = structuredClone(next);
+        draft.tuning = structuredClone(next);
+        if (online) remember(saved);
+        else
+          demoStorage().setItem(
+            demoKey(saved.board, saved.profile),
+            JSON.stringify(packProfile(saved)),
+          );
         notify(online ? "Настройки записаны и проверены" : "Демонастройки сохранены");
       }, true);
     };
@@ -768,17 +897,18 @@ $("#optionsOpen").onclick = openOptions;
 function chooseProfile() {
   dialog(
     "Профили",
-    `<p>${online ? "Выбор профиля переключит клавиатуру." : "Профили деморежима хранятся отдельно от устройства."}</p>` +
+    `<p>${online ? (isSayo() ? "Четыре локальных профиля O3C. Запись только после «Применить»." : "Слот переключится на плате. Если общие настройки отличаются, MKOD загрузит их для проверки перед записью.") : "Профили деморежима хранятся отдельно от устройства."}</p>` +
       draft.profiles
         .map(
           (name, i) =>
             `<button class="option" data-profile="${i}">${icon("layers")}${escapeHtml(name)}<small>${i === draft.profile ? icon("check") : ""}</small></button>`,
         )
         .join("") +
-      (isSayo()
-        ? ""
-        : `<h3>Название активного профиля</h3><div class="preset-fields"><label>Имя<input id="profileName" maxlength="32" value="${escapeHtml(draft.profiles[draft.profile])}"></label></div><div class="dialog-buttons"><button id="renameProfile" class="primary">${icon("save", 16)}Переименовать</button></div>`) +
-      `<h3>Файл настроек</h3><p class="tool-note">${isSayo() ? "Назначения FN0." : "Свитчи, пороги, слои и подсветка. Макросы, Advanced Key и калибровка не переносятся."}</p>
+      (online && !draft.pad?.readOnly
+        ? `<button id="loadLocal">Восстановить локальную копию</button>`
+        : "") +
+      `<h3>Название активного профиля</h3><div class="preset-fields"><label>Имя<input id="profileName" maxlength="32" value="${escapeHtml(draft.profiles[draft.profile])}"></label></div><div class="dialog-buttons"><button id="renameProfile" class="primary">${icon("save", 16)}Переименовать</button></div>` +
+      `<h3>Файл настроек</h3><p class="tool-note">${isSayo() ? "Слои FN, пороги, параметры устройства и цвета." : "Свитчи, пороги, слои, обе зоны RGB, частота и режим системы. Макросы, Advanced Key и калибровка остаются на плате."}</p>
       <div class="dialog-buttons"><button id="exportProfile">${icon("file", 16)}Экспорт</button><button id="importProfile">Импорт</button><input hidden type="file" id="profileFile" accept=".json,application/json"></div><p id="fileError" role="alert"></p>`,
   );
   all("[data-profile]").forEach(
@@ -789,12 +919,16 @@ function chooseProfile() {
         if (profile === draft.profile) return;
         guard(() =>
           working(async () => {
-            if (!online) useDemo(draft.board, profile);
-            else load(await bridge.run({ op: "switch", profile }), true);
+            await selectSlot(profile);
           }, online),
         );
       }),
   );
+  if ($("#loadLocal"))
+    $("#loadLocal").onclick = () => {
+      close();
+      guard(() => loadLocal(true));
+    };
   $("#exportProfile").onclick = exportProfile;
   $("#importProfile").onclick = () => $("#profileFile").click();
   $("#profileFile").onchange = (e) => importProfile(e.target.files[0]);
@@ -806,12 +940,24 @@ function chooseProfile() {
     if (name === draft.profiles[draft.profile]) return close();
     if (changed()) return notify("Сначала сохраните или отмените правки профиля.", true);
     close();
+    if (online && isSayo()) {
+      saved.profiles[draft.profile] = draft.profiles[draft.profile] = name;
+      bridge.storage.setItem(profileNames(draft.board), JSON.stringify(draft.profiles));
+      render();
+      return;
+    }
     if (!online) {
       draft.profiles[draft.profile] = name;
       saved.profiles[draft.profile] = name;
       try {
-        demoStorage().setItem(demoKey(draft.board, draft.profile), JSON.stringify(draft));
-        demoStorage().setItem("mkod.names." + modelId(draft.board), JSON.stringify(draft.profiles));
+        demoStorage().setItem(
+          demoKey(draft.board, draft.profile),
+          JSON.stringify(packProfile(draft)),
+        );
+        demoStorage().setItem(
+          "mkod.names.demo." + modelId(draft.board),
+          JSON.stringify(draft.profiles),
+        );
       } catch {
         notify("Браузер запретил локальное сохранение.", true);
         render();
@@ -828,21 +974,28 @@ function chooseProfile() {
   };
 }
 function refresh() {
-  guard(() => working(async () => load(await bridge.run({ op: "read" }), true, true)));
+  guard(() =>
+    working(async () => {
+      const fresh = await bridge.run({ op: "read" });
+      await readTuning(fresh);
+      load(fresh, true, true);
+    }),
+  );
 }
 function save() {
-  if (!changed() || busy || locked || calRunning) return;
+  if (!changed() || busy || locked || calRunning || draft.pad?.readOnly) return;
   const error = invalid();
   if (error) return notify(error, true);
   if (!online) {
     try {
-      demoStorage().setItem(demoKey(draft.board, draft.profile), JSON.stringify(draft));
+      demoStorage().setItem(
+        demoKey(draft.board, draft.profile),
+        JSON.stringify(packProfile(draft)),
+      );
       saved = structuredClone(draft);
       render();
       notify(
-        bridge.desktop
-          ? "Демопрофиль сохранён до закрытия окна"
-          : "Демопрофиль сохранён в браузере",
+        bridge.desktop ? "Демопрофиль сохранён на компьютере" : "Демопрофиль сохранён в браузере",
       );
     } catch {
       notify("Браузер запретил локальное сохранение.", true);
@@ -852,7 +1005,11 @@ function save() {
   const sayo = draft.board.protocol === "SayoV2";
   const keys = draft.keys.flatMap((k, i) => {
     const old = saved.keys[i];
-    const sw = k.preset && (k.preset !== old.preset || k.range !== old.range) && byId.get(k.preset);
+    const sw = sayo
+      ? k.range !== old.range
+        ? { travel: k.range }
+        : null
+      : k.preset && (k.preset !== old.preset || k.range !== old.range) && byId.get(k.preset);
     if (!sw && k.code === old.code && equal(k.travel, old.travel)) return [];
     const { row, col, code, travel } = k;
     return [
@@ -866,8 +1023,8 @@ function save() {
     ];
   });
   const codes = [];
-  if (!sayo && Array.isArray(draft.layers) && Array.isArray(saved.layers)) {
-    for (let layer = 0; layer < 4; layer++)
+  if (Array.isArray(draft.layers) && Array.isArray(saved.layers)) {
+    for (let layer = sayo ? 1 : 0; layer < draft.layers.length; layer++)
       for (let i = 0; i < draft.keys.length; i++) {
         const code = draft.layers[layer]?.[i];
         if (code !== undefined && code !== saved.layers[layer]?.[i])
@@ -877,10 +1034,29 @@ function save() {
   const system = !sayo && draft.system_mode !== saved.system_mode ? draft.system_mode : null;
   const light = !equal(draft.light, saved.light) ? draft.light : null;
   const palette = !equal(draft.palette, saved.palette) ? draft.palette : null;
-  const leds = !sayo && !equal(draft.leds, saved.leds) ? draft.leds : null;
+  const leds = !equal(draft.leds, saved.leds) ? draft.leds : null;
+  const fnLeds = !equal(draft.pad?.fnLeds, saved.pad?.fnLeds) ? draft.pad.fnLeds : null;
+  const lower = !equal(draft.lower, saved.lower) ? draft.lower : null;
+  const pad = !equal(draft.pad?.options, saved.pad?.options) ? draft.pad.options : null;
   const strip = !equal(draft.strip, saved.strip) ? draft.strip : null;
-  if (!keys.length && !codes.length && system === null && !light && !palette && !leds && !strip) {
+  const hz = draft.hz !== saved.hz ? draft.hz : 0;
+  const tuning = !equal(draft.tuning, saved.tuning) ? draft.tuning : null;
+  if (
+    !keys.length &&
+    !codes.length &&
+    system === null &&
+    !light &&
+    !palette &&
+    !leds &&
+    !strip &&
+    !lower &&
+    !fnLeds &&
+    !pad &&
+    !hz &&
+    !tuning
+  ) {
     rememberPresets(draft, draft);
+    remember(draft);
     saved = structuredClone(draft);
     render();
     return notify("Настройки уже совпадают. Модель сохранена в редакторе.");
@@ -888,7 +1064,10 @@ function save() {
   const parts = [
     keys.length ? "Клавиш: " + keys.length : "",
     codes.length ? "Назначений: " + codes.length : "",
-    leds ? "Индивидуальная подсветка" : light || palette ? "Подсветка" : "",
+    hz ? hz + " Гц · переподключение USB" : "",
+    tuning ? "Сон и фильтр дрожания" : "",
+    pad ? "Параметры O3C" : "",
+    leds || lower || fnLeds ? "Цвета диодов" : light || palette ? "Подсветка" : "",
     strip ? "Боковая подсветка" : "",
     ...[
       ...new Set(
@@ -908,18 +1087,33 @@ function save() {
     "Записать",
     () =>
       working(async () => {
+        const before = tuning ? await bridge.run({ op: "optionsRead" }) : null;
+        if (before && saved.tuning && !equal(before, saved.tuning))
+          throw Error("Параметры платы изменились. Обновите данные.");
         const result = await bridge.run({
           op: "apply",
-          profile: draft.profile,
+          profile: sayo ? 0 : draft.profile,
           keys,
           codes,
           system,
           light,
           palette,
           leds,
+          lower,
+          pad,
+          fnLeds,
           strip,
         });
+        if (tuning)
+          result.tuning = await bridge.run({
+            op: "optionsSet",
+            profile: result.profile,
+            before,
+            next: tuning,
+          });
         load(result, true, true, draft);
+        remember(saved);
+        if (hz) return writeRate(hz);
         notify("Изменения записаны и проверены");
       }, true),
   );
@@ -930,6 +1124,15 @@ function invalid() {
     const t = k.travel;
     const value = t.mode ? t.first : t.press;
     const limit = rangeFor(k);
+    if (isSayo())
+      return (
+        [t.top, t.bottom, t.down, t.up].some((v) => v > limit) ||
+        value < 50 ||
+        value > limit ||
+        t.release > value - 50 ||
+        (t.mode && (!t.up || !t.down)) ||
+        (draft.pad.analog === 20 && t.mode !== 1)
+      );
     return (
       !value ||
       t.top + t.bottom >= limit ||
@@ -940,6 +1143,8 @@ function invalid() {
       (t.mode && (!t.down || !t.up))
     );
   });
+  if (bad && isSayo())
+    return "Порог отпускания должен быть ниже нажатия минимум на 0,05 мм. Проверьте RT.";
   if (bad) return label(bad.original) + " · Проверьте точку срабатывания и границы хода";
 }
 function bar() {
@@ -956,13 +1161,25 @@ function bar() {
     (!online ||
       +draft.protocol.split(".")[1] >= 3 ||
       (draft.protocol.startsWith("1.2.") && +draft.protocol.split(".")[2] >= 1));
-  $("#macroOpen").hidden = $("#optionsOpen").hidden = !extras;
+  $("#macroOpen").hidden = !extras;
+  $("#optionsOpen").hidden = !extras && !isSayo();
   for (const section of ["#matrix", "#toolbar", "#panel", "#brush"])
-    $(section).inert = locked || (section === "#matrix" && tab === "light" && lightArea === 1);
+    $(section).inert =
+      locked ||
+      (!!draft.pad?.readOnly && tab !== "test" && tab !== "hub" && section !== "#matrix") ||
+      (section === "#matrix" && tab === "light" && lightArea === 1);
   setText("#profile span:nth-child(2)", draft.profiles[draft.profile]);
   setText(
     "#status span",
-    busy ? "Обмен по USB…" : locked ? "Нет связи" : online ? "Подключено" : "Деморежим",
+    busy
+      ? "Обмен по USB…"
+      : locked
+        ? "Нет связи"
+        : draft.pad?.readOnly
+          ? "Только чтение"
+          : online
+            ? "Подключено"
+            : "Деморежим",
   );
   $("#status").className = busy ? "" : locked ? "offline" : online ? "online" : "";
   $("#refresh").innerHTML = isHardware() ? icon("refresh", 18) : icon("plug", 18);
@@ -980,7 +1197,7 @@ function bar() {
   $("#refresh").disabled = calLock;
   $("#save").innerHTML = icon("save", 17) + (online ? "Применить" : "Сохранить");
   const error = invalid();
-  $("#save").disabled ||= !!error;
+  $("#save").disabled ||= !!error || !!draft.pad?.readOnly;
   $("#changes").classList.toggle("warning", !!error);
   setText("#changes", error || (isDirty ? "Есть изменения" : ""));
   $("#details").innerHTML =
@@ -991,6 +1208,8 @@ function bar() {
   document.title = (isDirty ? "• " : "") + "MKOD — " + draft.board.name;
 }
 
+$("#viewBoard").onclick = () =>
+  showBoard({ ...draft, leds: mainPixels(draft) }, selection, dialog, label, tab === "light");
 function board() {
   const root = $("#matrix");
   const pad = draft.board.protocol === "SayoV2";
@@ -1005,17 +1224,19 @@ function board() {
   root.innerHTML = draft.keys
     .map(
       (k, i) =>
-        `<button type="button" class="key" data-index="${i}" style="left:${(k.x * 100) / width}%;top:${(k.y * 100) / height}%;width:${(k.width * 100) / width}%;height:${400 / height}%"><span></span><small></small></button>`,
+        `<button type="button" class="key" data-index="${i}" style="left:${(k.x * 100) / width}%;top:${(k.y * 100) / height}%;width:${(k.width * 100) / width}%;height:${400 / height}%"><span></span>${tab === "light" ? diodeMarkup(draft, k) : ""}<small></small></button>`,
     )
     .join("");
+  layoutScene(draft, root);
   paint();
 }
 const isSayo = () => draft?.board?.protocol === "SayoV2";
-const linuxKey = () => "mkod.linux." + modelId(draft.board) + "." + draft.profile;
+const linuxKey = () =>
+  (online ? "mkod.linux." : "mkod.linux.demo.") + modelId(draft.board) + "." + draft.profile;
 function ensureLinux() {
   if (linuxLayers) return linuxLayers;
   try {
-    const data = JSON.parse(localStorage.getItem(linuxKey()));
+    const data = JSON.parse(bridge.storage.getItem(linuxKey()));
     if (
       Array.isArray(data) &&
       data.length === 4 &&
@@ -1033,29 +1254,30 @@ function ensureLinux() {
 }
 const shownLayers = () => (systemTab === "linux" ? ensureLinux() : draft.layers);
 function activeLayerCode(i) {
-  if (isSayo()) return draft.keys[i].code;
+  if (isSayo()) return customLayer ? draft.layers[customLayer][i] : draft.keys[i].code;
   const layers = shownLayers();
   return layers?.[customLayer]?.[i] ?? draft.keys[i].original;
 }
 function setActiveLayerCode(i, code) {
   if (isSayo()) {
-    draft.keys[i].code = code;
+    draft.layers[customLayer][i] = code;
+    if (!customLayer) draft.keys[i].code = code;
     return;
   }
   if (systemTab === "linux") {
     const layers = ensureLinux();
     layers[customLayer][i] = code;
     try {
-      localStorage.setItem(linuxKey(), JSON.stringify(layers));
+      bridge.storage.setItem(linuxKey(), JSON.stringify(layers));
     } catch {}
   } else {
     draft.layers[customLayer][i] = code;
   }
 }
-const ledIndex = (k) => k.row * 21 + k.col;
+const ledIndex = (k) => (isSayo() ? k.col : k.row * 21 + k.col);
 function codeChanged(i) {
   const k = draft.keys[i];
-  if (isSayo()) return k.code !== k.original;
+  if (isSayo()) return activeLayerCode(i) !== k.original;
   if (!draft.layers) return false;
   if (draft.layers[0]?.[i] !== undefined && draft.layers[0][i] !== k.original) return true;
   if (saved?.layers) return draft.layers.some((layer, l) => layer[i] !== saved.layers[l]?.[i]);
@@ -1066,6 +1288,7 @@ function activeAdvanced(i) {
   return rec && rec.type !== "NONE" ? rec : null;
 }
 function paint() {
+  renderScene(draft, tab, selection);
   const l = draft.light;
   all(".key").forEach((btn, i) => {
     const k = draft.keys[i];
@@ -1109,13 +1332,41 @@ function paint() {
       (k.original !== k.code ? " → " + label(k.code) : "") +
       (adv ? " · " + adv.type : "");
     if (tab === "light") {
-      const led = draft.leds?.[ledIndex(k)];
+      const led = mainPixels(draft)?.[ledIndex(k)];
       const c = led?.custom
         ? `rgb(${led.r},${led.g},${led.b})`
         : hue
           ? "rgb(" + hue + ")"
           : "hsl(" + ((k.x * 6 + k.y * 3) % 360) + " 90% 60%)";
-      btn.classList.toggle("custom-led", !!led?.custom);
+      let colored = false;
+      for (const dot of btn.querySelectorAll(".diode")) {
+        const upper = dot.dataset.bank === "upper",
+          pixel = (upper || !draft.lower ? mainPixels(draft) : draft.lower)[+dot.dataset.led];
+        colored ||= !!pixel?.custom;
+        const on =
+          (!draft.double_led || !!(l.power & (upper ? 2 : 1))) &&
+          l.power &&
+          l.brightness &&
+          !draft.pad?.options?.disableLed;
+        const value = pixel?.custom
+          ? rgbHex([pixel.r, pixel.g, pixel.b])
+          : l.slot
+            ? rgbHex(draft.palette[l.slot])
+            : "hsl(" + ((k.x * 6 + k.y * 3) % 360) + " 90% 60%)";
+        dot.style.setProperty("--dot", on ? value : "#17191d");
+        dot.dataset.inkValue = value;
+        btn.style.setProperty(upper ? "--north" : "--south", on ? value : "#14191c");
+        const title =
+          (dot.dataset.space ? "Пробел " + dot.dataset.space + " · " : "") +
+          (draft.double_led ? (upper ? "Верхний" : "Нижний") : "Диод") +
+          " · " +
+          (pixel?.custom ? value.toUpperCase() : "Эффект") +
+          (on ? "" : " · выключен");
+        btn.title += "\n" + title;
+        dot.title = title;
+      }
+      btn.classList.toggle("custom-led", colored);
+      btn.setAttribute("aria-label", btn.title);
       btn.style.setProperty("--led", c);
       btn.style.setProperty("--lit", l.power ? l.brightness + "%" : "0%");
       btn.style.setProperty("--speed", 5 - l.speed * 0.043 + "s");
@@ -1150,9 +1401,11 @@ function toggleKey(i, add = !selection.has(i)) {
   controls();
 }
 const matrix = $("#matrix");
-let lightArea = 0,
+let paintBank = "both",
+  lightArea = 0,
   brushMode = "paint",
   gradientEnd = "#69d6ff";
+const mainPixels = (s) => (s.pad && lightLayer ? s.pad.fnLeds[lightLayer - 1] : s.leds);
 const lightZone = () => (lightArea ? draft.strip : draft);
 const brushHistory = [[], []],
   brushRedo = [[], []];
@@ -1161,22 +1414,51 @@ function resetBrush() {
   lightingDrag = false;
   brushMode = "paint";
 }
-function brushTargets() {
-  return lightArea
-    ? draft.strip.leds.map((_, i) => ({ idx: i, x: i }))
-    : draft.keys.map((key, i) => ({
-        idx: ledIndex(key),
-        x: key.x + key.width / 2,
+// A stroke snapshots both banks as one transaction. Strip indices never
+// share this space even on keyboards with a second LED under every key.
+function pixels() {
+  if (isSayo()) return mainPixels(draft);
+  return !lightArea && draft.lower ? draft.leds.concat(draft.lower) : lightZone().leds;
+}
+function replacePixels(list) {
+  if (isSayo() && lightLayer) {
+    draft.pad.fnLeds[lightLayer - 1] = list;
+    return;
+  }
+  if (!lightArea && draft.lower) {
+    const n = draft.leds.length;
+    draft.leds = list.slice(0, n);
+    draft.lower = list.slice(n);
+  } else lightZone().leds = list;
+}
+function brushTargets(bank = paintBank) {
+  if (lightArea) return draft.strip.leds.map((_, i) => ({ idx: i, x: i }));
+  return draft.keys.flatMap((key, i) =>
+    positions(draft, key).flatMap(({ idx, fraction, span, number }) => {
+      const item = {
+        idx,
+        x: key.x + key.width * fraction,
+        span: key.width * span,
+        number,
         code: key.original,
         i,
-      }));
+      };
+      if (!draft.lower) return [item];
+      const lower = { ...item, idx: item.idx + draft.leds.length };
+      return bank === "both" ? [item, lower] : [bank === "upper" ? item : lower];
+    }),
+  );
 }
 function brushStatus() {
   if (!$("#paintCount")) return;
   const zone = lightZone(),
     items = brushTargets();
-  const custom = items.filter(({ idx }) => zone.leds[idx]?.custom).length;
-  setText("#paintCount", `${custom} из ${items.length}${lightArea ? " диодов" : " клавиш"}`);
+  const leds = pixels(),
+    custom = items.filter(({ idx }) => leds[idx]?.custom).length;
+  setText(
+    "#paintCount",
+    `${custom} из ${items.length} ${!lightArea && draft.double_led && !draft.lower ? "пар" : "диодов"}`,
+  );
   $("#clearLeds").disabled = !custom;
   $("#paintUndo").disabled = !brushHistory[lightArea].length;
   $("#paintRedo").disabled = !brushRedo[lightArea].length;
@@ -1202,8 +1484,8 @@ function brushStep(redo) {
   const from = (redo ? brushRedo : brushHistory)[lightArea],
     to = (redo ? brushHistory : brushRedo)[lightArea];
   if (!from.length) return;
-  to.push(lightZone().leds);
-  lightZone().leds = from.pop();
+  to.push(pixels());
+  replacePixels(from.pop());
   brushStatus();
   paint();
   bar();
@@ -1215,7 +1497,7 @@ function ink(hex) {
 }
 function applyBrush(targets, mode, continuation = false) {
   const zone = lightZone(),
-    leds = zone.leds;
+    leds = pixels();
   if (!targets.length || !leds?.length) return;
   if (mode === "sample") {
     const target = leds[targets[0].idx];
@@ -1233,7 +1515,12 @@ function applyBrush(targets, mode, continuation = false) {
     if (!leds[idx]) continue;
     const t = mode === "gradient" ? (x - min) / Math.max(1, max - min) : 0;
     const [r, g, b] = start.map((v, i) => Math.round(v + (end[i] - v) * t));
-    const next = mode === "erase" ? { r: 0, g: 0, b: 0, custom: false } : { r, g, b, custom: true };
+    const next =
+      mode === "erase"
+        ? isSayo()
+          ? mainPixels(saved)[idx]
+          : { r: 0, g: 0, b: 0, custom: false }
+        : { r, g, b, custom: true };
     if (equal(leds[idx], next)) continue;
     if (!changed && !continuation) {
       const history = brushHistory[lightArea];
@@ -1245,6 +1532,7 @@ function applyBrush(targets, mode, continuation = false) {
     changed = true;
   }
   if (changed) {
+    replacePixels(leds);
     brushStatus();
     paint();
     bar();
@@ -1252,14 +1540,30 @@ function applyBrush(targets, mode, continuation = false) {
   return changed;
 }
 function connectBrush(surface, selector, index, isStrip) {
-  const active = () => tab === "light" && Boolean(lightArea) === isStrip && !busy && !locked;
-  function stroke(btn) {
+  const active = () =>
+    tab === "light" && Boolean(lightArea) === isStrip && !busy && !locked && !draft.pad?.readOnly;
+  function hit(btn, source) {
+    if (isStrip) return [{ idx: index(btn), x: 0 }];
+    const point = source.closest("[data-led]");
+    const anchors = point
+      ? [+point.dataset.led]
+      : positions(draft, draft.keys[+btn.dataset.index]).map((v) => v.idx);
+    const bank = point?.dataset.bank || paintBank;
+    return anchors.flatMap((idx) => {
+      const north = { idx, x: 0 };
+      if (!draft.lower) return [north];
+      const south = { idx: idx + draft.leds.length, x: 0 };
+      return bank === "both" ? [north, south] : [bank === "lower" ? south : north];
+    });
+  }
+  function stroke(source) {
+    const btn = source?.closest(selector);
     if (!btn || !lightingDrag) return;
-    const idx = index(btn);
+    const targets = hit(btn, source),
+      idx = targets.map((t) => t.idx).join("-");
     if (idx === lightingDrag.last) return;
     lightingDrag.last = idx;
-    if (applyBrush([{ idx, x: 0 }], lightingDrag.mode, lightingDrag.edited))
-      lightingDrag.edited = true;
+    if (applyBrush(targets, lightingDrag.mode, lightingDrag.edited)) lightingDrag.edited = true;
   }
   surface.addEventListener("pointerdown", (e) => {
     if (!active() || ![0, 2].includes(e.button)) return;
@@ -1268,12 +1572,12 @@ function connectBrush(surface, selector, index, isStrip) {
     const mode = e.button === 2 ? "erase" : e.altKey ? "sample" : brushMode;
     lightingDrag = { mode, last: -1, edited: false };
     surface.setPointerCapture(e.pointerId);
-    stroke(b);
+    stroke(e.target);
     if (mode === "sample") lightingDrag = false;
   });
   surface.addEventListener("pointermove", (e) => {
     if (active() && lightingDrag && e.buttons)
-      stroke(document.elementFromPoint(e.clientX, e.clientY)?.closest(selector));
+      stroke(document.elementFromPoint(e.clientX, e.clientY));
   });
   for (const event of ["pointerup", "pointercancel", "lostpointercapture"])
     surface.addEventListener(event, () => (lightingDrag = false));
@@ -1282,7 +1586,7 @@ function connectBrush(surface, selector, index, isStrip) {
   });
   surface.addEventListener("click", (e) => {
     const b = e.target.closest(selector);
-    if (active() && e.detail === 0 && b) applyBrush([{ idx: index(b), x: 0 }], brushMode);
+    if (active() && e.detail === 0 && b) applyBrush(hit(b, e.target), brushMode);
   });
 }
 connectBrush(matrix, ".key", (b) => ledIndex(draft.keys[+b.dataset.index]), false);
@@ -1295,18 +1599,19 @@ const lightHint = (zone) =>
 function readColors() {
   working(async () => {
     const frame = await bridge.run({ op: "lightFrame", area: lightArea });
+    if (!lightArea && draft.lower) frame.push(...(await bridge.run({ op: "lightFrame", area: 2 })));
     const targets = brushTargets();
     const width = Math.max(...draft.keys.map((k) => k.x + k.width)),
       height = Math.max(...draft.keys.map((k) => k.y + 4));
     const cells = targets
-      .map(({ i, idx }) => {
+      .map(({ i, idx, x, span, number }) => {
         const [r, g, b] = frame[idx],
           color = rgbHex([r, g, b]);
         const dark = r * 299 + g * 587 + b * 114 < 140000;
         const key = draft.keys[i];
-        const name = key ? label(key.original) : String(idx + 1);
+        const name = number ? "П" + number : key ? label(key.original) : String(idx + 1);
         const pos = key
-          ? `left:${(key.x * 100) / width}%;top:${(key.y * 100) / height}%;width:${(key.width * 100) / width}%;height:${400 / height}%`
+          ? `left:${((x - span / 2) * 100) / width}%;top:${((key.y + (draft.lower && paintBank === "both" && idx >= draft.leds.length ? 2 : 0)) * 100) / height}%;width:${(span * 100) / width}%;height:${(draft.lower && paintBank === "both" ? 200 : 400) / height}%`
           : "";
         return `<button data-sample="${color}" style="--ink:${color};color:${dark ? "white" : "#141b20"};${pos}" title="${escapeHtml(name)} · ${color.toUpperCase()}">${escapeHtml(name)}</button>`;
       })
@@ -1330,12 +1635,13 @@ function readColors() {
 function lightTools(row) {
   const zone = lightZone(),
     targets = brushTargets();
-  row.innerHTML = `${draft.strip ? '<button data-area="0">Клавиши</button><button data-area="1">Боковая лента</button><i class="divider"></i>' : ""}
+  row.innerHTML = `${draft.strip ? '<button data-area="0">Диоды</button><button data-area="1">Боковая лента</button><i class="divider"></i>' : ""}
   <span class="tool-note" id="paintCount"></span><div class="spacer"></div>
-  ${online ? `<button id="readColors" title="Прочитать текущие цвета с клавиатуры">${icon("eye", 16)} Снимок RGB</button>` : ""}
+  ${online && !isSayo() ? `<button id="readColors" title="Прочитать текущие цвета с клавиатуры">${icon("eye", 16)} Снимок RGB</button>` : ""}
   <button id="paintUndo" title="Отменить мазок · Ctrl+Z" aria-label="Отменить мазок">${icon("undo", 16)}</button>
   <button id="paintRedo" title="Повторить мазок" aria-label="Повторить мазок">${icon("undo", 16)}</button>
   <label for="power">Подсветка</label>${switchButton("power", zone.light.power > 0, "Подсветка")}`;
+  if (isSayo()) row.querySelector("label[for=power]").hidden = $("#power").hidden = true;
   if ($("#readColors")) $("#readColors").onclick = readColors;
   for (const b of all("[data-area]")) {
     b.setAttribute("aria-pressed", +b.dataset.area === lightArea);
@@ -1364,7 +1670,7 @@ function lightTools(row) {
     "#ffffff",
     "#000000",
   ];
-  editor.innerHTML = `${lightArea ? `<div id="stripLeds">${targets.map(({ idx }) => `<button data-pixel="${idx}" aria-label="Диод ${idx + 1}"></button>`).join("")}</div>` : ""}
+  editor.innerHTML = `${lightArea ? stripMarkup(draft, targets) : ""}
     <div class="ink-row">
     <label class="ink"><input type="color" id="paintColor" aria-label="Цвет кисти"><input aria-label="HEX кисти" id="paintHex" maxlength="7" spellcheck="false"></label>
     <div class="ink-row chips">${chips.map((color) => `<button style="--ink:${color}" data-ink="${color}" aria-label="Цвет ${color}"></button>`).join("")}</div>
@@ -1376,6 +1682,76 @@ function lightTools(row) {
     <label class="ink gradient"><button id="gradient" title="От кисти к выбранному цвету слева направо">Градиент</button><input type="color" id="gradientEnd" aria-label="Конечный цвет" value="${gradientEnd}"></label>
     <div class="spacer"></div><button class="plain" id="clearLeds">Сбросить цвета</button></div>
     <p class="tool-note" id="lightHint">${lightHint(zone)}</p>`;
+  if (!lightArea && draft.double_led) {
+    const split = draft.lower;
+    const modes = split
+      ? [
+          ["both", "Оба"],
+          ["upper", "Верхний"],
+          ["lower", "Нижний"],
+        ]
+      : [
+          [3, "Оба"],
+          [2, "Верхний"],
+          [1, "Нижний"],
+        ];
+    editor.insertAdjacentHTML(
+      "afterbegin",
+      `<div class="ink-row banks"><b>${split ? "Красить" : "Светится"}</b>
+    ${modes.map(([v, t]) => `<button data-bank-mode="${v}" aria-pressed="${(split ? paintBank : zone.light.power) === v}">${t}</button>`).join("")}
+    <span class="tool-note">${split ? "Нажмите на точку для одного диода. Центр красит выбранные ряды." : "В этой прошивке у пары один цвет. Ряд включается на всей плате."}</span>
+    ${draft.split_enabled != null ? `<button id="enableSplit">${split ? "Объединить цвета" : "Разделить цвета"}</button>` : ""}
+    </div>`,
+    );
+    for (const b of all("[data-bank-mode]"))
+      b.onclick = () => {
+        if (split) paintBank = b.dataset.bankMode;
+        else zone.light.power = +b.dataset.bankMode;
+        render();
+      };
+    if ($("#enableSplit"))
+      $("#enableSplit").onclick = () =>
+        guard(() =>
+          confirmAction(
+            "Изменить режим диодов?",
+            split
+              ? "Верхний и нижний ряды будут использовать общий цвет."
+              : "Каждый ряд получит независимую настройку цвета.",
+            "Переключить",
+            () =>
+              working(
+                async () =>
+                  load(await bridge.run({ op: "splitLighting", enabled: !split }), true, true),
+                true,
+              ),
+          ),
+        );
+  }
+  if (isSayo()) {
+    if (draft.pad.fnLeds?.length) {
+      row.insertAdjacentHTML(
+        "afterbegin",
+        draft.layers
+          .map(
+            (_, i) =>
+              `<button data-led-layer="${i}" aria-pressed="${i === lightLayer}">FN${i}</button>`,
+          )
+          .join(""),
+      );
+      for (const btn of all("[data-led-layer]"))
+        btn.onclick = () => {
+          lightLayer = +btn.dataset.ledLayer;
+          resetBrush();
+          render();
+        };
+    }
+    $("#fillWasd").hidden = $("#fillArrows").hidden = true;
+    $("#clearLeds").textContent = "Вернуть цвета";
+    setText(
+      "#lightHint",
+      "Постоянный RGB для FN" + lightLayer + ". Ластик возвращает цвет до редактирования.",
+    );
+  }
   if (lightArea) connectBrush($("#stripLeds"), "[data-pixel]", (b) => +b.dataset.pixel, true);
   for (const b of all("[data-brush]"))
     b.onclick = () => {
@@ -1501,7 +1877,15 @@ function travelTemplates() {
           draft.step,
         ),
       );
-      keys.forEach((k, i) => (k.travel = values[i]));
+      keys.forEach((k, i) => {
+        const t = values[i];
+        if (isSayo()) {
+          if (draft.pad.analog === 20) t.mode = 1;
+          t.first = t.press = press;
+          t.release = press - 50;
+        }
+        k.travel = t;
+      });
       close();
       paint();
       controls();
@@ -1546,7 +1930,12 @@ function tools() {
     $("#clear").onclick = () => choose([]);
   } else if (tab === "custom") {
     if (isSayo()) {
-      row.innerHTML = icon("keys") + "FN0 · Выберите одну из трёх клавиш для переназначения.";
+      row.innerHTML = `<div class="layer-tabs">${draft.layers.map((_, i) => `<button class="layer-btn" data-layer="${i}" aria-pressed="${i === customLayer}">FN${i}</button>`).join("")}</div><span class="tool-note">Защищены сложные назначения и скрипты.</span>`;
+      for (const button of all("[data-layer]"))
+        button.onclick = () => {
+          customLayer = +button.dataset.layer;
+          render();
+        };
       return;
     }
     const layerNames = ["Main", "Fn1", "Fn2", "Fn3"];
@@ -1642,7 +2031,12 @@ const getValue = (k, id) => k.travel[travelField(k, id)];
 function field(id, title, { light = false, big = false, disabled = false } = {}) {
   const keys = selected();
   const max = light ? 100 : Math.min(...keys.map(rangeFor));
-  const min = light || id === "top" || id === "bottom" ? 0 : draft.step;
+  const min =
+    light || id === "release" || id === "top" || id === "bottom"
+      ? 0
+      : isSayo() && id === "act"
+        ? 50
+        : draft.step;
   const step = light ? 1 : draft.step;
   const v = light ? lightZone().light[id] : getValue(keys[0], id);
   const mixed = !light && keys.some((k) => getValue(k, id) !== v);
@@ -1677,10 +2071,22 @@ function bindFields() {
       } else {
         selected().forEach((k) => {
           k.travel[travelField(k, id)] = v;
-          if (id === "act" && !k.travel.mode) k.travel.release = v;
+          if (isSayo() && id === "act") {
+            k.travel.first = k.travel.press = v;
+            k.travel.release = Math.min(k.travel.release, v - 50);
+          } else if (id === "act" && !k.travel.mode) k.travel.release = v;
         });
         if (id === "act") {
-          setText(".scale span:nth-child(2)", "");
+          if (isSayo()) {
+            const release = $('[data-field="release"] input[type=range]');
+            const val = selected()[0].travel.release;
+            release.value = val;
+            release.style.setProperty("--fill", (100 * val) / +release.max + "%");
+            $("#n-release").value = selected().every((k) => k.travel.release === val)
+              ? mm(val)
+              : "";
+          }
+          if (!isSayo()) setText(".scale span:nth-child(2)", "");
           $(".act .switch-art")?.update({ press: v / range.max });
         }
       }
@@ -1714,7 +2120,8 @@ function bindFields() {
         e.preventDefault();
         set(
           +range.value +
-            (e.key === "ArrowUp" ? 1 : -1) * (light ? 1 : e.shiftKey ? +range.step : 10),
+            (e.key === "ArrowUp" ? 1 : -1) *
+              (light ? 1 : e.shiftKey ? +range.step : Math.max(10, +range.step)),
         );
       }
     };
@@ -1730,8 +2137,11 @@ function bindFields() {
 const byId = new Map(switches.map((sw) => [sw.id, sw]));
 function drawHero(sw) {
   try {
-    if (sw) localStorage.setItem("mkod.illustration", sw.id);
-    else sw = byId.get(localStorage.getItem("mkod.illustration"));
+    if (sw) bridge.storage.setItem("mkod.illustration", JSON.stringify(sw.id));
+    else {
+      const raw = bridge.storage.getItem("mkod.illustration");
+      sw = byId.get(raw) || byId.get(JSON.parse(raw));
+    }
   } catch {}
   $("#hero").innerHTML = switchArt(sw || fallback, "hero");
 }
@@ -1749,12 +2159,14 @@ const fingerprint = (k) => [k.axis, k.range, k.coefficient, k.travel];
 function rememberPresets(state, source) {
   const labels = state.keys.map((k, i) => {
     const p = source.keys[i];
-    return byId.get(p.preset)?.travel === k.range && equal(p.travel, k.travel)
+    return (state.pad
+      ? byId.get(p.preset)?.o3c && p.range === k.range
+      : byId.get(p.preset)?.travel === k.range) && equal(p.travel, k.travel)
       ? [fingerprint(k), p.preset]
       : null;
   });
   try {
-    localStorage.setItem(presetKey(state), JSON.stringify(labels));
+    bridge.storage.setItem(presetKey(state), JSON.stringify(labels));
   } catch {}
   return labels;
 }
@@ -1762,10 +2174,14 @@ function restorePresets(state, source) {
   try {
     const labels = source
       ? rememberPresets(state, source)
-      : JSON.parse(localStorage.getItem(presetKey(state)));
+      : JSON.parse(bridge.storage.getItem(presetKey(state)));
     state.keys.forEach((k, i) => {
       const entry = labels?.[i];
-      if (entry && byId.get(entry[1])?.travel === k.range && equal(entry[0], fingerprint(k)))
+      if (
+        entry &&
+        (state.pad ? byId.get(entry[1])?.o3c : byId.get(entry[1])?.travel === k.range) &&
+        equal(entry[0], fingerprint(k))
+      )
         k.preset = entry[1];
     });
   } catch {}
@@ -1786,18 +2202,27 @@ function drawHub() {
     length = $("#length").value;
   const match = switches.filter(
     (sw) =>
-      (!maker || sw.brand === maker) &&
-      query.split(/\s+/).every((part) => sw.id.toLowerCase().includes(part)) &&
+      (!maker || sw.brand === maker || (maker === "O3C" && sw.o3c)) &&
+      query
+        .split(/\s+/)
+        .every((part) =>
+          (sw.id + (sw.o3c ? " SayoDevice O3C" : "")).toLowerCase().includes(part),
+        ) &&
       (!length || length === (sw.travel < 3400 ? "short" : sw.travel < 3600 ? "mid" : "long")),
   );
+  if (isSayo()) match.sort((a, b) => Number(b.o3c) - Number(a.o3c));
   const active = new Set(selected().map((k) => activeSwitch(k).id));
   setText(
     "#hubDesc",
-    !isSayo() && !draft.switch_writable
-      ? "Прошивка не поддерживает свободный выбор диапазона. Каталог доступен для просмотра."
-      : draft.capabilities.actuation
-        ? "Выберите свитч — его ход и профиль срабатывания применятся к клавишам."
-        : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
+    isSayo()
+      ? draft.pad.analog
+        ? "В начале списка — комплектации O3C. После замены свитча выполните калибровку на устройстве."
+        : "O3C · доступны модели и просмотр параметров."
+      : !draft.switch_writable
+        ? "Прошивка не поддерживает свободный выбор диапазона. Каталог доступен для просмотра."
+        : draft.capabilities.actuation
+          ? "Выберите свитч — его ход и профиль срабатывания применятся к клавишам."
+          : "Для O3C доступен просмотр каталога. Запись хода и частоты не поддерживается.",
   );
   setText("#matches", `Найдено ${match.length} из ${switches.length}`);
   $("#clearFilters").hidden = !(query || maker || length);
@@ -1809,7 +2234,7 @@ function drawHub() {
           i,
         ) => `<button class="tile-card" data-sw="${i}" aria-pressed="${active.has(sw.id)}" style="--tint:${sw.stem}">
     <div class="sample">${switchArt(sw)}${active.has(sw.id) ? icon("check") : ""}</div>
-    <small>${escapeHtml(sw.brand)}</small><b>${escapeHtml(sw.name)}</b>
+    <small>${escapeHtml(sw.brand)}${sw.o3c ? " · O3C" : ""}</small><b>${escapeHtml(sw.name)}</b>
     <div class="spec"><span>${mm(sw.travel)} мм</span><span>3D</span></div>
     </button>`,
       )
@@ -1820,7 +2245,7 @@ function drawHub() {
 function initHub() {
   setText("#hubCount", switches.length);
   $("#maker").innerHTML =
-    '<option value="">Все производители</option>' +
+    '<option value="">Все производители</option><option value="O3C">SayoDevice O3C</option>' +
     [...new Set(switches.map((s) => s.brand))]
       .sort()
       .map((b) => `<option>${escapeHtml(b)}</option>`)
@@ -1833,7 +2258,13 @@ function initHub() {
   $("#backToBoard").onclick = backToBoard;
 }
 function switchDialog(sw) {
-  const canApply = draft.capabilities.actuation && draft.switch_writable && !locked;
+  const sayo = isSayo(),
+    v1 = draft.pad?.analog === 20;
+  const canApply =
+    draft.capabilities.actuation &&
+    (sayo ? sw.o3c && !draft.pad.readOnly : draft.switch_writable && sw.travel <= 4000) &&
+    !locked;
+  const stroke = sayo ? Math.min(4000, sw.travel) : sw.travel;
   const intro = `<div class="preview studio-view" style="--tint:${sw.stem}">
        <div class="studio-frame">${switchArt(sw, "studio")}<span aria-hidden="true">↔ Вращайте модель</span></div>
        <div class="studio-info">
@@ -1848,14 +2279,18 @@ function switchDialog(sw) {
          <span>Размеры приблизительные</span>
        </div>
      </div>`;
-  const note = online
-    ? `<p>${sw.axis === 14608 ? "Для Yaoguang HE используется общая таблица SparkLink. На SU66 Max этот коэффициент ещё не проверен." : sw.axis ? "Будут записаны ход и коэффициент магнита." : "Точного коэффициента для этой модели нет. Изменится диапазон, текущий коэффициент сохранится."} Выбирайте установленный свитч. После физической замены выполните калибровку.</p>`
-    : "<p>В деморежиме изменения сохраняются локально.</p>";
+  const note = sayo
+    ? `<p>${v1 ? "Analog Key v1 сохраняет диапазон датчика. Изменятся пороги и Rapid Trigger." : "Диапазон датчика до " + mm(stroke) + " мм. Калибровка и параметры магнита сохраняются."}</p>`
+    : online
+      ? `<p>${sw.axis === 14608 ? "Для Yaoguang HE используется общая таблица SparkLink. На SU66 Max этот коэффициент ещё не проверен." : sw.axis ? "Будут записаны ход и коэффициент магнита." : "Точного коэффициента для этой модели нет. Изменится диапазон, текущий коэффициент сохранится."} Выбирайте установленный свитч. После физической замены выполните калибровку.</p>`
+      : "<p>В деморежиме изменения сохраняются локально.</p>";
   dialog(
     sw.brand + " " + sw.name,
     intro +
       (!canApply
-        ? "<p>Для этого устройства доступен только просмотр. Контроллер не подтвердил свободную настройку диапазона.</p>"
+        ? sayo
+          ? "<p>Для O3C выберите совместимую комплектацию в фильтре SayoDevice O3C. Нужна поддержка настройки датчиков.</p>"
+          : "<p>Этот диапазон недоступен для записи на данную плату.</p>"
         : `<div class="preset-fields"><label>Клавиши<select id="scope"><option value="all">Все клавиши (${draft.keys.length})</option><option value="selected" ${!selection.size ? "disabled" : ""}>Выбранные (${selection.size})</option></select></label>
     <label>Срабатывание, мм<input type="number" inputmode="decimal" id="presetPress" step="${draft.step / 1000}" min="${draft.step / 1000}"></label>
     <p id="limits"></p></div><div id="summary"></div>${note}
@@ -1892,7 +2327,7 @@ function switchDialog(sw) {
   const base = hubProfile(sw.travel, draft.step);
   function preview() {
     const keys = targets();
-    const limit = sw.travel;
+    const limit = v1 ? Math.min(...keys.map((k) => k.range)) : stroke;
     const value = press.valueAsNumber * 1000;
     press.max = limit / 1000;
     submit.disabled = true;
@@ -1906,6 +2341,7 @@ function switchDialog(sw) {
       if (!Number.isFinite(value) || !press.validity.valid)
         throw Error("Укажите порог с шагом " + mm(draft.step) + " мм.");
       const t = presetTravel({ ...base, press: value }, limit, draft.step);
+      if (sayo) t.release = t.press - 50;
       setText(
         "#summary",
         `Rapid Trigger · ${t.mode ? mm(t.down) + " / " + mm(t.up) + " мм" : "выкл."}   ·   Мёртвые зоны · ${mm(t.top)} / ${mm(t.bottom)} мм`,
@@ -1927,7 +2363,7 @@ function switchDialog(sw) {
     for (const k of keys) {
       k.preset = sw.id;
       k.travel = { ...travel };
-      k.range = sw.travel;
+      if (!v1) k.range = stroke;
     }
     if (scope.value === "all") selection = new Set(draft.keys.map((_, i) => i));
     close();
@@ -1940,6 +2376,73 @@ function switchDialog(sw) {
   };
   preview();
 }
+function padTravel(keys) {
+  const legacy = draft.pad.analog === 20;
+  const mode = keys[0].travel.mode;
+  const enabled = keys.every((k) => k.travel.mode > 0);
+  const mixed = keys.some((k) => k.travel.mode !== mode);
+  const match = mode > 1 && !mixed;
+  $("#panel").innerHTML = `<article class="act">${cardHead("stroke", "Пороги O3C")}
+    ${legacy ? "" : `<label class="stack">Ход датчика, мм<input id="padStroke" type="number" step="0.05" min="1" max="4" placeholder="—" value="${keys.every((k) => k.range === keys[0].range) ? keys[0].range / 1000 : ""}"></label>`}
+    ${field("act", "Нажатие")}${field("release", "Отпускание")}
+    <p class="tool-note">Минимальная разница 0,05 мм · шаг ${mm(draft.step)} мм</p>
+  </article>
+  <article>${cardHead("trigger", "Rapid Trigger", legacy ? "" : switchButton("rapid", enabled, "Rapid Trigger"))}
+    ${field("down", "Повторное нажатие", { disabled: !enabled })}
+    ${field("up", "Подъём", { disabled: !enabled })}
+  </article>
+  <article>${cardHead("zone", legacy ? "Зона RT · v1" : "Режим RT")}
+    ${legacy ? "" : `<label class="stack">Область срабатывания<select id="padMode" ${enabled ? "" : "disabled"}><option value="1">В заданной зоне</option><option value="2" ${match ? "selected" : ""}>Полный ход · RT Match</option></select></label>`}
+    ${
+      match
+        ? `<label class="stack">RT Match · 2–127<input type="number" id="match" min="2" max="127" value="${mode}"></label>`
+        : field("top", "Верхняя граница", { disabled: !enabled }) +
+          field("bottom", "Область RT", { disabled: !enabled })
+    }
+    ${legacy ? '<p class="tool-note">Отдельного флага включения RT в формате v1 нет.</p>' : ""}
+  </article>`;
+  function setMode(n) {
+    for (const k of keys) {
+      const t = k.travel;
+      t.press = t.first = t.mode ? t.first : t.press;
+      t.mode = n;
+      if (n) {
+        t.down ||= 200;
+        t.up ||= 200;
+      }
+    }
+    controls();
+    paint();
+    bar();
+  }
+  if (!legacy) {
+    $("#padStroke").onchange = (e) => {
+      const input = e.target;
+      if (!input.value || !input.reportValidity()) return;
+      const limit = Math.round(input.valueAsNumber * 1000);
+      if (keys.some((k) => Object.entries(k.travel).some(([f, v]) => f !== "mode" && v > limit))) {
+        notify("Сначала уменьшите пороги и границы RT до нового хода.", true);
+        controls();
+        return;
+      }
+      for (const k of keys) {
+        k.range = limit;
+        delete k.preset;
+      }
+      controls();
+      paint();
+      bar();
+    };
+    $("#rapid").onclick = () => setMode(enabled ? 0 : 1);
+    $("#padMode").onchange = (e) => setMode(+e.target.value);
+    if ($("#match"))
+      $("#match").onchange = (e) => {
+        if (e.target.validity.valid && e.target.value) setMode(e.target.valueAsNumber);
+        else e.target.value = mode;
+      };
+  }
+  bindFields();
+}
 function travelPanel() {
   const keys = selected();
   if (!keys.length) {
@@ -1947,6 +2450,7 @@ function travelPanel() {
       `<div class="empty">${icon("select", 32)}<h2>Выберите клавиши для настройки</h2><span>Нажмите на клавишу или проведите по нескольким с зажатой кнопкой мыши.</span></div>`;
     return;
   }
+  if (isSayo()) return padTravel(keys);
   const first = activeSwitch(keys[0]);
   const sw = keys.some((k) => activeSwitch(k).id !== first.id)
     ? { ...fallback, name: "Разные модели" }
@@ -2039,6 +2543,7 @@ async function chooseSystem(mode) {
         leds: null,
       });
       load(state, true, true);
+      remember(saved);
       systemTab = target;
       render();
       notify("Системная раскладка переключена");
@@ -2050,34 +2555,34 @@ function customPanel() {
   if (isSayo()) {
     if (!idxs.length) {
       $("#panel").innerHTML =
-        `<div class="empty">${icon("select", 32)}<h2>Выберите клавишу</h2><span>Для O3C доступны обычные назначения FN0.</span></div>`;
+        `<div class="empty">${icon("select", 32)}<h2>Выберите клавишу</h2><span>Выберите клавишу O3C для назначения на слое FN.</span></div>`;
       return;
     }
-    const key = draft.keys[idxs[0]];
-    const options = KEYCODE_GROUPS.flatMap((g) => g.codes)
-      .filter((c) => (c.code >= 4 && c.code <= 82) || (c.code >= 224 && c.code <= 231))
-      .filter((c) => !key.original || c.code !== 0xf101);
-    $("#panel").innerHTML = `<article class="mapping">${cardHead("keys", "Назначение O3C")}
-      <div class="mapping-pair"><kbd>${escapeHtml(label(key.original))}</kbd>${icon("arrow", 18, 90)}<kbd>${escapeHtml(label(key.code))}</kbd></div>
-      <button id="factory" ${key.code === key.original || !key.mappable ? "disabled" : ""}>${icon("undo", 16)}По умолчанию</button></article>
-      <article class="map-options"><div class="keypick-grid">${options
-        .map(
-          (c) =>
-            `<button data-pick-code="${c.code}" aria-pressed="${c.code === key.code}">${escapeHtml(c.label)}</button>`,
-        )
-        .join("")}</div></article>`;
-    all("[data-pick-code]").forEach(
-      (b) =>
-        (b.onclick = () => {
-          if (!key.mappable) return notify("Эта клавиша защищена от переназначения.", true);
-          key.code = +b.dataset.pickCode;
-          render();
-        }),
-    );
-    $("#factory").onclick = () => {
-      key.code = key.original;
-      render();
+    const i = idxs[0],
+      key = draft.keys[i],
+      current = activeLayerCode(i);
+    const editable = draft.pad.editable[customLayer][i],
+      factory = customLayer ? 0 : key.original;
+    const options = [
+      { code: 0, label: "Нет" },
+      ...KEYCODE_GROUPS.flatMap((g) => g.codes).filter(
+        (c) => (c.code >= 4 && c.code <= 164) || (c.code >= 224 && c.code <= 231),
+      ),
+    ];
+    $("#panel").innerHTML =
+      `<article class="mapping">${cardHead("keys", "Назначение · FN" + customLayer)}
+      <div class="mapping-pair"><kbd>${escapeHtml(label(key.original))}</kbd>${icon("arrow", 18, 90)}<kbd>${editable ? (current ? escapeHtml(label(current)) : "—") : "🔒"}</kbd></div>
+      <button id="factory" ${current === factory || !editable ? "disabled" : ""}>По умолчанию</button></article>
+      <article class="map-options"><div class="keypick-grid">${options.map((c) => `<button data-pick-code="${c.code}" aria-pressed="${c.code === current}" ${editable ? "" : "disabled"}>${escapeHtml(c.label)}</button>`).join("")}</div></article>`;
+    const assign = (code) => {
+      if (editable) {
+        setActiveLayerCode(i, code);
+        render();
+      }
     };
+    for (const button of all("[data-pick-code]"))
+      button.onclick = () => assign(+button.dataset.pickCode);
+    $("#factory").onclick = () => assign(factory);
     return;
   }
   const linux = systemTab === "linux";
@@ -2133,7 +2638,7 @@ function customPanel() {
         }
         if (linux) {
           try {
-            localStorage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
+            bridge.storage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
           } catch {}
         }
         render();
@@ -2146,7 +2651,7 @@ function customPanel() {
     }
     if (linux) {
       try {
-        localStorage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
+        bridge.storage.setItem(linuxKey(), JSON.stringify(ensureLinux()));
       } catch {}
     }
     render();
@@ -2164,13 +2669,19 @@ function customPanel() {
     $("#linuxReset").onclick = () => {
       linuxLayers = structuredClone(draft.layers);
       try {
-        localStorage.setItem(linuxKey(), JSON.stringify(linuxLayers));
+        bridge.storage.setItem(linuxKey(), JSON.stringify(linuxLayers));
       } catch {}
       render();
     };
   }
 }
 function lightPanel() {
+  if (isSayo()) {
+    $("#panel").innerHTML = "";
+    if (draft.pad.options?.disableLed)
+      $("#panel").innerHTML = "<p>Диоды отключены. Включите их в разделе «Устройство».</p>";
+    return;
+  }
   const zone = lightZone(),
     light = zone.light;
   const names = { 0: "Статичный", 1: "Волна", 7: "Дыхание", 16: "На нажатие" };
@@ -2225,7 +2736,7 @@ function emptyAdvanced() {
 }
 function persistAdvanced() {
   try {
-    localStorage.setItem(advStorageKey(), JSON.stringify(advancedRecords));
+    bridge.storage.setItem(advStorageKey(), JSON.stringify(advancedRecords));
   } catch {}
 }
 async function loadAdvanced() {
@@ -2242,7 +2753,7 @@ async function loadAdvanced() {
     } else {
       let stored = null;
       try {
-        stored = JSON.parse(localStorage.getItem(advStorageKey()));
+        stored = JSON.parse(bridge.storage.getItem(advStorageKey()));
       } catch {}
       advancedRecords =
         Array.isArray(stored) && stored.length === draft.keys.length ? stored : emptyAdvanced();
@@ -2830,7 +3341,7 @@ function resetReadings() {
 }
 function showDepth(values) {
   liveValues = values.slice();
-  const display = draft.board.protocol === "SayoV2" ? String : mm3;
+  const display = isSayo() && !draft.pad.analog ? String : mm3;
   const measured = online ? saved.keys : draft.keys;
   const depth = Math.max(...values);
   const index = values.indexOf(depth);
@@ -2899,7 +3410,7 @@ async function monitor() {
 }
 function testPanel() {
   testPeakMode = false;
-  const raw = draft.board.protocol === "SayoV2";
+  const raw = isSayo() && !draft.pad.analog;
   const unit = raw ? "отсч." : "мм";
   $("#panel").innerHTML = `
     <article>${cardHead("keyboard", "Последняя клавиша")}<strong class="reading" id="last">—</strong></article>
@@ -2980,6 +3491,7 @@ all("nav [data-tab]").forEach(
       if (calRunning || calBusy) return notify("Сначала завершите или отмените калибровку.", true);
       tab = b.dataset.tab;
       if (tab === "advanced") selection.clear();
+      if (tab === "custom" && isSayo()) selection = new Set([[...selection][0] ?? 0]);
       window.scrollTo(0, 0);
       render();
     }),
@@ -3010,7 +3522,7 @@ $("#introHelp").onclick = $("#help").onclick = () =>
   <h3>Магнитные свитчи</h3><p>Перетаскивайте свитч для вращения. Кнопка «Вид сверху» показывает форму штока, а «В разборе» разделяет детали. При поддержке контроллером свободной настройки «Применить» записывает диапазон датчика и, если есть в таблице, коэффициент магнита. Тест показывает реальные показания. Механический ход задаёт сам свитч. После замены откалибруйте клавиши.</p>
   <p><b>Custom Key</b> — слои Main/Fn1–Fn3 и системные раскладки WIN/MAC, а также локальный слой LINUX. <b>Advanced Key</b> — SOCD, DKS, MPT, MT, TGL, END и Rapid Snap.</p>
   <p><b>Калибровка</b> запускает измерение силы магнитов: нажимайте каждую клавишу до упора, после статуса NEW калибровка сохранится автоматически. <b>Подсветка</b> красится индивидуально: ЛКМ по клавише, ПКМ — сброс.</p>
-  <p>Для SayoDevice O3C доступны простые назначения FN0 и тест трёх датчиков. Настройки хода, подсветки и частоты пока недоступны.</p>
+  <p>SayoDevice O3C поддерживает слои FN0–FN4. Параметры датчиков, частота USB, цвета и задержки появляются при подтверждении соответствующего формата. Для особых функций доступен <a href="https://sayodevice.com/" target="_blank" rel="noopener noreferrer">конфигуратор Sayo</a>.</p>
   <h3>Макросы и профили</h3><p>Составьте макрос из нажатий, отпусканий и пауз, сохраните слот и назначьте его в Custom Key. В меню активного профиля можно сохранить настройки в JSON и проверить их перед переносом на такую же модель.</p>
   <h3>Быстрые действия</h3><p>Ctrl + A — все клавиши. Ctrl + S — сохранить. Esc — закрыть окно.</p>`,
   );
@@ -3032,7 +3544,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.6.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.7.0 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;

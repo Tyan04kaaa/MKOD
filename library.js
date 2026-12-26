@@ -16,9 +16,17 @@ export function packProfile(state) {
       col: k.col,
       code: k.code,
       preset: k.preset ?? null,
+      ...(state.pad ? { range: k.range } : {}),
       travel: k.travel,
     })),
     layers: state.layers,
+    hz: state.hz,
+    system: state.system_mode,
+    lower: state.lower,
+    options: state.pad?.options || null,
+    fnLeds: state.pad?.fnLeds,
+    analog: state.pad?.analog,
+    tuning: state.tuning || null,
     main: zone(state),
     strip: zone(state.strip),
   };
@@ -42,6 +50,27 @@ export function unpackProfile(raw, state, byId, groups) {
   const vector = (src, size, fn) =>
     Array.isArray(src) && src.length === size ? src.map(fn) : fail();
   const sayo = state.board.protocol === "SayoV2";
+  if (raw.hz && raw.hz !== state.hz) {
+    if (!state.rates.includes(raw.hz)) fail("Эта частота недоступна на устройстве.");
+    next.hz = raw.hz;
+  }
+  if (!sayo && raw.system !== undefined) next.system_mode = n(raw.system, 1);
+  if (!sayo && raw.tuning) {
+    if (typeof raw.tuning.shake !== "boolean") fail();
+    next.tuning = { shake: raw.tuning.shake, sleep: n(raw.tuning.sleep, 120) };
+  }
+  if (sayo && raw.options) {
+    if (!state.pad?.options) fail();
+    for (const [key, value] of Object.entries(state.pad.options)) {
+      const max = state.pad.limits[key],
+        incoming = raw.options[key];
+      if (incoming === value) continue;
+      if (!max || typeof incoming !== typeof value) fail();
+      next.pad.options[key] = typeof value === "boolean" ? incoming : n(incoming, max);
+    }
+  }
+  const basic = (v) =>
+    Number.isInteger(v) && (v === 0 || (v >= 4 && v <= 164) || (v >= 224 && v <= 231));
   const code = (v, old) =>
     v === old || (allowed.has(v) && v !== 0xf200)
       ? v
@@ -50,19 +79,34 @@ export function unpackProfile(raw, state, byId, groups) {
     const key = next.keys[i];
     if (key.row !== k.row || key.col !== k.col) fail();
     if (sayo) {
+      if (k.code !== key.code && (!key.mappable || !basic(k.code))) fail();
+      key.code = next.layers[0][i] = k.code;
+      if (!raw.analog) return;
+      if (raw.analog !== state.pad.analog) fail("Другая версия датчиков O3C.");
+      if (raw.analog === 28 && k.range !== undefined && k.range !== key.range) {
+        if (n(k.range, 4000) < 1000 || k.range % 50 !== 0) fail();
+        key.range = k.range;
+      }
+      if (k.preset && byId.get(k.preset)?.o3c) key.preset = k.preset;
+      else delete key.preset;
+      const t = Object.fromEntries(
+        travelFields.map((f) => [f, n(k.travel[f], f === "mode" ? 127 : key.range)]),
+      );
+      const trigger = t.mode ? t.first : t.press;
       if (
-        k.code !== key.code &&
-        (!key.mappable ||
-          !Number.isInteger(k.code) ||
-          !((k.code >= 4 && k.code <= 82) || (k.code >= 224 && k.code <= 231)))
+        trigger < 50 ||
+        t.release > trigger - 50 ||
+        (t.mode && (!t.up || !t.down)) ||
+        (raw.analog === 20 && (t.mode !== 1 || travelFields.slice(1).some((f) => t[f] % 50)))
       )
         fail();
-      key.code = k.code;
+      key.travel = t;
       return;
     }
     if (k.preset !== null) {
       const sw = byId.get(k.preset);
-      if (!sw || !state.switch_writable) fail("Контроллер не поддерживает этот профиль свитча.");
+      if (!sw || sw.travel > 4000 || !state.switch_writable)
+        fail("Контроллер не поддерживает этот профиль свитча.");
       key.preset = sw.id;
       key.range = sw.travel;
     }
@@ -85,6 +129,17 @@ export function unpackProfile(raw, state, byId, groups) {
     next.layers = vector(raw.layers, state.layers.length, (l, i) =>
       vector(l, state.keys.length, (c, j) => code(c, state.layers[i][j])),
     );
+  if (sayo && raw.layers?.length === 5) {
+    for (let i = 1; i < 5; i++)
+      next.layers[i] = vector(raw.layers[i], state.keys.length, (v, j) =>
+        v === state.layers[i][j] || (state.pad.editable[i][j] && basic(v)) ? v : fail(),
+      );
+  }
+  const pixels = (src, old) =>
+    vector(src, old?.length, (l) => {
+      if (typeof l.custom !== "boolean") fail();
+      return { r: n(l.r), g: n(l.g), b: n(l.b), custom: l.custom };
+    });
   function zone(src, dst) {
     if (!src) return;
     if (!dst?.effects) fail("Для этого профиля нужна дополнительная зона подсветки.");
@@ -93,14 +148,28 @@ export function unpackProfile(raw, state, byId, groups) {
     const slotZero = dst.palette[0];
     dst.palette = vector(src.palette, 8, (rgb) => vector(rgb, 3, (v) => n(v)));
     dst.palette[0] = slotZero;
-    dst.leds = vector(src.leds, dst.leds.length, (l) => {
-      if (typeof l.custom !== "boolean") fail();
-      return { r: n(l.r), g: n(l.g), b: n(l.b), custom: l.custom };
-    });
+    dst.leds = pixels(src.leds, dst.leds);
   }
   if (!sayo) {
     zone(raw.main, next);
     zone(raw.strip, next.strip);
+    if (raw.lower) next.lower = pixels(raw.lower, state.lower);
+  } else if (raw.main) {
+    const padPixels = (src, old) => {
+      const out = pixels(src, old);
+      if (
+        out.some(
+          (v, i) => !v.custom && (old[i].custom || ["r", "g", "b"].some((c) => v[c] !== old[i][c])),
+        )
+      )
+        fail();
+      return out;
+    };
+    next.leds = padPixels(raw.main.leds, state.leds);
+    if (raw.fnLeds)
+      next.pad.fnLeds = vector(raw.fnLeds, state.pad.fnLeds.length, (src, i) =>
+        padPixels(src, state.pad.fnLeds[i]),
+      );
   }
   return next;
 }

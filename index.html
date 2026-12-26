@@ -7,8 +7,8 @@
     <meta name="theme-color" content="#0c1013" />
     <title>MKOD — Подключение</title>
     <link rel="icon" href="./mkod.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="./style.css?v=f94f9fd6bfd2" />
-    <script type="module" src="./app.js?v=f94f9fd6bfd2"></script>
+    <link rel="stylesheet" href="./style.css?v=eed8bfd707dc" />
+    <script type="module" src="./app.js?v=eed8bfd707dc"></script>
   </head>
   <body>
     <div id="entry">
@@ -47,7 +47,7 @@
         <span data-icon="keyboard"></span>
         <div id="supported"></div>
         <div class="spacer"></div>
-        <span>MKOD 0.6.0</span>
+        <span>MKOD 0.7.0</span>
       </div>
     </div>
     <div id="editor" hidden>
@@ -119,11 +119,15 @@
         <main>
           <div id="work">
             <section class="stage" aria-label="Клавиатура">
+              <button id="viewBoard" title="Повернуть макет и скачать GLB">
+                <span data-icon="cube"></span>3D
+              </button>
               <div id="keyboard">
                 <div id="o3c" aria-hidden="true" hidden>
                   <div class="oled"><b>O3C</b><i></i><i></i><i></i></div>
                   <div class="knob"></div>
                 </div>
+                <canvas id="boardScene" aria-hidden="true" hidden></canvas>
                 <div id="matrix" role="group" aria-label="Выбор клавиш"></div>
               </div>
             </section>
