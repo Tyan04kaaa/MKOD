@@ -1,7 +1,9 @@
 //! SayoDevice O3C stock API v2. Frame lengths include the command header.
 //! Only single, complete commands are accepted. See PROTOCOL.md for sources.
+mod packet;
 use super::{Command, Transport};
 use crate::{Board, Capabilities, Led, Pad, PadOptions, Result, Snapshot, Travel, preview};
+use packet::{Address, Reply};
 use serde_json::{Value, json};
 
 pub(super) const CAPABILITIES: Capabilities = Capabilities {
@@ -13,7 +15,6 @@ pub(super) const CAPABILITIES: Capabilities = Capabilities {
     lighting: false,
     live_depth: true,
 };
-const BAD: &str = "Некорректный ответ SayoDevice API v2.";
 const STALE: &str = "Перечитайте настройки O3C перед записью.";
 const UNSUPPORTED: &str = "Команда недоступна для этой ревизии O3C.";
 const VERIFY: &str = "O3C не подтвердила запись. Перечитайте назначения.";
@@ -37,14 +38,29 @@ fn u16_at(data: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([data[i], data[i + 1]])
 }
 
-// API v2 uses a 16-bit additive checksum including the HID report ID.
-fn sum(data: &[u8]) -> u16 {
-    data.as_chunks::<2>()
-        .0
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != 1)
-        .fold(0u16, |v, (_, b)| v.wrapping_add(u16_at(b, 0)))
+fn depths(data: &[u8]) -> Result<[u16; 3]> {
+    let values = match data.len() {
+        6 => std::array::from_fn(|i| u16_at(data, 2 * i)),
+        3 => std::array::from_fn(|i| u16::from(data[i]) * 50),
+        n => return Err(format!("получено {n} байт вместо 3 или 6.")),
+    };
+    if values.iter().any(|v| *v > 8000) {
+        return Err(format!("значение вне диапазона ({} байт).", data.len()));
+    }
+    Ok(values)
+}
+
+// On affected FF12 devices, compare stable fields only. Live depth and
+// uptime vary. All other commands require a verified checksum, even in the UI.
+fn consistent(command: u8, a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && match command {
+            0 => a.len() >= 4 && a[..4] == b[..4] && a.get(12..) == b.get(12..),
+            2 => a.len() >= 16 && a[12..16] == b[12..16],
+            16 => a.len() == 56 && a == b,
+            21 => depths(a).is_ok() && depths(b).is_ok(),
+            _ => false,
+        }
 }
 
 fn binding(data: &[u8]) -> Option<u16> {
@@ -67,108 +83,174 @@ impl<T: Transport> Sayo<T> {
         }
     }
 
-    async fn request(&mut self, command: u8, index: u8, data: &[u8]) -> Result<Vec<u8>> {
-        let (id, size) = if self.board.usage_page == 0xff12 {
-            (0x22, 1024)
-        } else {
-            (0x21, 64)
-        };
-        if data.len() + 8 > size {
-            return Err(UNSUPPORTED.into());
-        }
-        let echo = if command == 0x15 { 0x12 } else { 0x13 };
-        let mut frame = vec![0; size];
-        let length = (4 + data.len()) as u16;
-        frame[0] = id;
-        frame[1] = echo;
-        frame[4..6].copy_from_slice(&length.to_le_bytes());
-        frame[6] = command;
-        frame[7] = index;
-        frame[8..8 + data.len()].copy_from_slice(data);
-        let checksum = sum(&frame);
-        frame[2..4].copy_from_slice(&checksum.to_le_bytes());
-        let reply = self.io.exchange(id, &frame[1..]).await?;
-        if reply.len() < 7
-            || reply.len() >= size
-            || reply[0] != echo
-            || reply[5..7] != [command, index]
-        {
-            return Err(BAD.into());
-        }
-        frame[1..=reply.len()].copy_from_slice(&reply);
-        let len = usize::from(u16_at(&frame, 4));
-        let end = 4 + len;
-        let padded = (end + 1) & !1;
-        if len < 4 || padded > reply.len() + 1 || sum(&frame[..padded]) != u16_at(&frame, 2) {
-            return Err(BAD.into());
-        }
-        Ok(frame[8..end].to_vec())
+    async fn exchange(&mut self, address: Address, echo: u8, data: &[u8]) -> Result<Reply> {
+        let frame = address.encode(echo, data)?;
+        let body = self
+            .io
+            .exchange(frame[0], &frame[1..])
+            .await
+            .map_err(|e| address.error(e))?;
+        address.decode(echo, &body)
     }
 
-    async fn depth(&mut self) -> Result<[u16; 3]> {
-        let data = self.request(0x15, 1, &[0]).await?;
-        let values = match data.len() {
-            6 => std::array::from_fn(|i| u16_at(&data, 2 * i)),
-            3 => std::array::from_fn(|i| u16::from(data[i]) * 50),
-            _ => {
-                return Err(format!(
-                    "O3C · датчики 15/01 вернули {} байт вместо 3 или 6.",
-                    data.len()
-                ));
-            }
+    // Change the echo on the second attempt. A delayed response to the first
+    // request must not count as the independent second reading.
+    async fn query(
+        &mut self,
+        command: u8,
+        index: u8,
+        notice: &mut Option<String>,
+    ) -> Result<Vec<u8>> {
+        let address = Address::new(self.board.usage_page, command, index);
+        let (echo, data): (u8, &[u8]) = match command {
+            0x15 if index == 1 => (0x12, &[0]),
+            0 | 2 | 3 | 16 | 17 | 20 | 28 => (0x13, &[]),
+            _ => return Err(UNSUPPORTED.into()), // in particular, never repeat Save
         };
-        if values.iter().any(|v| *v > 8000) {
-            return Err(BAD.into());
+        let mut previous: Option<Vec<u8>> = None;
+        let mut first_error = None;
+        for attempt in [echo, 0x03] {
+            let result = self
+                .exchange(address, attempt, data)
+                .await
+                .and_then(|reply| {
+                    if command == 0x15 {
+                        depths(&reply.bytes).map_err(|e| address.error(e))?;
+                    }
+                    if reply.bytes.is_empty() && command != 0 {
+                        return Err(address.error("пустой ответ без данных."));
+                    }
+                    Ok(reply)
+                });
+            match result {
+                Ok(Reply {
+                    bytes,
+                    header_only: false,
+                }) => {
+                    if attempt == echo
+                        && command == 0
+                        && (bytes.len() < 4 || u16_at(&bytes, 0) != 9)
+                    {
+                        continue;
+                    }
+                    return Ok(bytes);
+                }
+                Ok(Reply {
+                    bytes,
+                    header_only: true,
+                }) => {
+                    if let Some(prev) = previous {
+                        if !consistent(command, &prev, &bytes) {
+                            return Err(
+                                address.error("не удалось подтвердить данные двумя чтениями.")
+                            );
+                        }
+                        notice.get_or_insert_with(|| {
+                            address.error("контрольная сумма охватывает только заголовок.")
+                        });
+                        return Ok(bytes);
+                    }
+                    previous = Some(bytes);
+                }
+                Err(e) if attempt == echo => first_error = Some(e),
+                Err(e) => {
+                    return Err(match first_error {
+                        Some(first) if first != e => format!("{first} Повтор · {e}"),
+                        _ => e,
+                    });
+                }
+            }
         }
-        Ok(values)
+        Err(address.error("нет двух согласованных ответов с полной длиной."))
+    }
+
+    // All optional records and every readback after a write require a full checksum.
+    async fn checked(&mut self, command: u8, index: u8) -> Result<Vec<u8>> {
+        let mut issue = None;
+        let bytes = self.query(command, index, &mut issue).await?;
+        match issue {
+            None => Ok(bytes),
+            Some(reason) => Err(reason),
+        }
+    }
+
+    async fn write(&mut self, command: u8, index: u8, data: &[u8]) -> Result<()> {
+        let address = Address::new(self.board.usage_page, command, index);
+        let reply = self.exchange(address, 0x13, data).await?;
+        if reply.header_only {
+            return Err(address.error("контрольная сумма записи не подтверждена."));
+        }
+        Ok(())
     }
 
     async fn read(&mut self) -> Result<State> {
-        let mut info = self.request(0, 0, &[]).await?;
-        if info.len() < 4 || u16_at(&info, 0) != 9 {
-            // Some revisions return an empty acknowledgement before DeviceInfo.
-            // Retry the read only, never send the date/time initialisation payload.
-            info = self.request(0, 0, &[]).await?;
-        }
+        let mut issue = None;
+        let identity = self.query(0, 0, &mut issue).await;
+        let info = identity.as_deref().unwrap_or_default();
         let model = info.get(..2).map_or(0, |b| u16_at(b, 0));
         let ver = info.get(2..4).map_or(0, |b| u16_at(b, 0));
         let api = info.get(12..).unwrap_or_default();
-        let sys = if model != 9 || api.contains(&2) {
-            self.request(2, 0, &[]).await.unwrap_or_default()
+        let confirmed = model == 9 && info.len() >= 4;
+        let sys = if !confirmed || api.contains(&2) || issue.is_some() {
+            self.query(2, 0, &mut issue).await.unwrap_or_default()
         } else {
             Vec::new()
         };
         let sys_matches = sys.len() >= 16
             && u16_at(&sys, 12) == self.board.vendor_id
             && u16_at(&sys, 14) == self.board.product_id;
-        let confirmed = model == 9 && info.len() >= 4;
-        // SystemInfo is independent of DeviceInfo. A different explicit model
-        // never obtains write access even when USB identifiers are shared.
-        // Early units can omit the model word. In that case a known HID
-        // collection, all three depth channels and exact KeyInfo geometry
-        // below are mandatory, and the whole session stays read-only.
+        if sys.len() >= 16 && !sys_matches {
+            return Err(Address::new(self.board.usage_page, 2, 0).error(format!(
+                "другой USB ID {:04X}:{:04X}.",
+                u16_at(&sys, 12),
+                u16_at(&sys, 14)
+            )));
+        }
+        // A failed DeviceInfo is never evidence of a missing model code. An
+        // independent, matching SystemInfo is mandatory in that case.
+        if let Err(e) = &identity {
+            if !sys_matches {
+                return Err(e.clone());
+            }
+            issue = Some(e.clone());
+        }
         let missing_id = model == 0 || model == u16::MAX;
         let has_config = api.contains(&16) && api.contains(&21);
-        if !sys_matches && (sys.len() >= 16 || (!confirmed && !missing_id && !has_config)) {
-            return Err(format!(
-                "O3C · HID {:04X}, DeviceInfo {:04X} ({} байт), версия {}.{} · SysInfo {}. Закройте SayoDevice и повторите подключение.",
-                self.board.usage_page,
-                model,
+        if !confirmed && !sys_matches && !missing_id && !has_config {
+            return Err(Address::new(self.board.usage_page, 0, 0).error(format!(
+                "неизвестная модель {model:04X} ({} байт), версия {}.{}. SysInfo не подтверждён.",
                 info.len(),
                 ver >> 8,
-                ver & 255,
-                if sys.len() >= 16 {
-                    format!("{:04X}:{:04X}", u16_at(&sys, 12), u16_at(&sys, 14))
-                } else {
-                    "нет ответа".into()
-                }
-            ));
+                ver & 255
+            )));
         }
-        self.depth().await?;
+        if !confirmed {
+            issue.get_or_insert_with(|| {
+                Address::new(self.board.usage_page, 0, 0).error(format!(
+                    "код модели {model:04X} не подтверждён ({} байт).",
+                    info.len()
+                ))
+            });
+        }
+        let depth = self.query(0x15, 1, &mut issue).await;
+        // A positively identified board may show verified settings even if
+        // its firmware has no supported live-depth format. Never enable writes.
+        if let Err(e) = &depth {
+            if !confirmed || issue.is_some() {
+                return Err(e.clone());
+            }
+            issue = Some(e.clone());
+        }
+
         let mut view = preview(self.board);
-        view.firmware = format!("{}.{}", ver >> 8, ver & 255);
+        view.firmware = if info.len() < 4 {
+            "—".into()
+        } else {
+            format!("{}.{}", ver >> 8, ver & 255)
+        };
         view.protocol = "2".into();
         view.capabilities = CAPABILITIES;
+        view.capabilities.live_depth = depth.is_ok();
         view.leds.clear();
         view.effects = 0;
         view.rates.clear();
@@ -176,7 +258,8 @@ impl<T: Transport> Sayo<T> {
         let mut pad = Pad {
             analog: 0,
             model,
-            read_only: !confirmed,
+            read_only: true,
+            connection_issue: None,
             cpu: 0,
             adc: [0; 2],
             options: None,
@@ -198,26 +281,56 @@ impl<T: Transport> Sayo<T> {
         }
         let mut records = Vec::new();
         for (i, key) in view.keys.iter_mut().enumerate() {
-            let data = self.request(0x10, i as u8, &[]).await?;
+            let data = match self.query(0x10, i as u8, &mut issue).await {
+                Ok(data) => data,
+                Err(e) if confirmed && depth.is_ok() && issue.is_none() => {
+                    // Verified board and depth, but no usable mappings. Show
+                    // the tester alone, never the demo's default bindings.
+                    issue = Some(e);
+                    view.capabilities.remap = false;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             if !geometry(&data, i) {
-                return Err(format!(
-                    "O3C · раскладка v1 не подтверждена. Код {model:04X}, запись {} ({} байт).",
-                    i + 1,
-                    data.len()
-                ));
+                return Err(
+                    Address::new(self.board.usage_page, 16, i as u8).error(format!(
+                        "раскладка v1 не подтверждена. Код {model:04X}, запись {} байт.",
+                        data.len()
+                    )),
+                );
             }
             for (layer, codes) in view.layers.iter_mut().enumerate() {
                 let code = binding(&data[8 * layer..]);
                 codes[i] = code.unwrap_or_default();
-                pad.editable[layer][i] = confirmed && code.is_some();
+                pad.editable[layer][i] = code.is_some();
             }
             key.code = view.layers[0][i];
             key.mappable = pad.editable[0][i];
             records.push(data);
         }
+        pad.read_only = issue.is_some();
+        pad.connection_issue = issue;
+        if pad.read_only {
+            for layer in &mut pad.editable {
+                layer.fill(false);
+            }
+            for key in &mut view.keys {
+                key.mappable = false;
+            }
+        }
+        if !view.capabilities.remap {
+            for key in &mut view.keys {
+                key.code = 0;
+            }
+            for layer in &mut view.layers {
+                layer.fill(0);
+            }
+            records.clear();
+        }
         let mut options = Vec::new();
         if api.contains(&3)
-            && let Ok(b) = self.request(3, 0, &[]).await
+            && let Ok(b) = self.checked(3, 0).await
             && (24..=56).contains(&b.len())
         {
             pad.options = Some(options_at(&b, false));
@@ -227,7 +340,7 @@ impl<T: Transport> Sayo<T> {
                 && b[23] <= 3
             {
                 view.hz = hz;
-                if confirmed && b[23] > 0 {
+                if !pad.read_only && b[23] > 0 {
                     view.rates = USB[..=b[23] as usize].to_vec();
                     view.rates.sort_unstable_by(|a, b| b.cmp(a));
                 }
@@ -244,7 +357,7 @@ impl<T: Transport> Sayo<T> {
         };
         if cmd != 0 {
             for i in 0..3 {
-                let Ok(data) = self.request(cmd, i, &[]).await else {
+                let Ok(data) = self.checked(cmd, i).await else {
                     break;
                 };
                 let Some((t, range)) = decode_travel(cmd, &data) else {
@@ -269,7 +382,7 @@ impl<T: Transport> Sayo<T> {
         let mut lamps = Vec::new();
         if api.contains(&17) {
             for i in 0..3 {
-                let Ok(data) = self.request(17, i, &[]).await else {
+                let Ok(data) = self.checked(17, i).await else {
                     break;
                 };
                 if !geometry(&data, usize::from(i)) {
@@ -297,7 +410,7 @@ impl<T: Transport> Sayo<T> {
                         .collect::<Vec<Led>>()
                 };
                 let mut layers = (0..5).map(layer);
-                view.leds = layers.next().ok_or(BAD)?;
+                view.leds = layers.next().ok_or(UNSUPPORTED)?;
                 pad.fn_leds = layers.collect();
             } else {
                 lamps.clear();
@@ -319,7 +432,8 @@ impl<T: Transport> Sayo<T> {
             return Err(UNSUPPORTED.into());
         }
         let current = self.read().await?;
-        if old.view != current.view
+        if current.view.pad.as_ref().is_none_or(|p| p.read_only)
+            || old.view != current.view
             || old.records != current.records
             || old.options != current.options
             || old.lamps != current.lamps
@@ -336,16 +450,19 @@ impl<T: Transport> Sayo<T> {
 
     async fn commit(&mut self, edits: Vec<(u8, u8, Vec<u8>)>) -> Result<()> {
         for (cmd, i, data) in &edits {
-            self.request(*cmd, *i, data).await?;
-            let got = self.request(*cmd, *i, &[]).await?;
+            self.write(*cmd, *i, data).await?;
+            let got = self.checked(*cmd, *i).await?;
             if !sensor_equal(*cmd, &got, data) {
                 return Err(VERIFY.into());
             }
         }
         if !edits.is_empty() {
-            self.request(13, 0, &[]).await?;
+            self.write(13, 0, &[]).await?;
         }
         let after = self.read().await?;
+        if after.view.pad.as_ref().is_none_or(|p| p.read_only) {
+            return Err(VERIFY.into());
+        }
         for (cmd, i, data) in edits {
             let got = match cmd {
                 3 => Some(&after.options),
@@ -367,8 +484,16 @@ impl<T: Transport> Sayo<T> {
         match command {
             Command::Read => self.state = None,
             Command::Depth => {
-                self.state.as_ref().ok_or(STALE)?;
-                return Ok(json!(self.depth().await?));
+                let view = &self.state.as_ref().ok_or(STALE)?.view;
+                if !view.capabilities.live_depth {
+                    return Err(UNSUPPORTED.into());
+                }
+                let data = if view.pad.as_ref().is_some_and(|p| p.read_only) {
+                    self.query(0x15, 1, &mut None).await?
+                } else {
+                    self.checked(0x15, 1).await?
+                };
+                return Ok(json!(depths(&data)?));
             }
             Command::Rate { hz } => {
                 let view = &self.state.as_ref().ok_or(STALE)?.view;
@@ -377,11 +502,11 @@ impl<T: Transport> Sayo<T> {
                 }
                 let mut data = self.fresh().await?.options;
                 data[22] = USB.iter().position(|n| *n == hz).ok_or(UNSUPPORTED)? as u8;
-                self.request(3, 0, &data).await?;
-                if self.request(3, 0, &[]).await? != data {
+                self.write(3, 0, &data).await?;
+                if self.checked(3, 0).await? != data {
                     return Err(VERIFY.into());
                 }
-                let ack = self.request(13, 0, &[]).await.is_ok();
+                let ack = self.write(13, 0, &[]).await.is_ok();
                 return Ok(json!({"reconnect":true,"ack":ack}));
             }
             Command::Apply {

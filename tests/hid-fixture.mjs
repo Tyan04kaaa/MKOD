@@ -38,6 +38,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         });
         this.sensors = [];
         this.writes = [];
+        this.packets = [];
       }
       this.profile = 0;
       this.profileCount = 4;
@@ -68,7 +69,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       this.opened = false;
     }
     sayo(id, packet) {
-      const large = this.collections[0].usagePage === 0xff12;
+      const large = this.dualReports ? id === 0x22 : this.collections[0].usagePage === 0xff12;
       if (!this.opened || id !== (large ? 0x22 : 0x21) || packet.length !== (large ? 1023 : 63))
         throw Error("Invalid Sayo frame");
       const frame = Uint8Array.of(id, ...packet);
@@ -83,6 +84,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         i = frame[7],
         length = view.getUint16(4, true) - 4;
       this.commands.push(cmd);
+      this.packets.push({ cmd, echo: frame[1], length });
       let payload = [];
       if (cmd === 0 && !length) {
         payload = [this.modelCode ?? this.boardId, 0, this.version ?? 31, 0];
@@ -131,7 +133,14 @@ export function installHid({ catalog = [], initial = [] } = {}) {
       frame.fill(0, 8);
       frame.set(payload, 8);
       view.setUint16(4, 4 + payload.length, true);
+      if (cmd === 0 && this.firstStatus) {
+        this.firstStatus = false;
+        frame.fill(0, 8);
+        view.setUint16(4, 0x4004, true);
+      }
       view.setUint16(2, this.corrupt ? 0 : sum(), true);
+      if (this.headerOnly && large) frame.copyWithin(2, 0, 2);
+      this.hook?.({ cmd, index: i, echo: frame[1], frame, length });
       const response = new Event("inputreport");
       response.reportId = id;
       response.data = new DataView(frame.buffer, 1);

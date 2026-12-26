@@ -116,6 +116,7 @@ pub struct Pad {
     pub analog: u8,
     pub model: u16,
     pub read_only: bool,
+    pub connection_issue: Option<String>,
     pub cpu: u32,
     pub adc: [u32; 2],
     pub options: Option<PadOptions>,
@@ -203,6 +204,7 @@ pub fn preview(board: Board) -> Snapshot {
             analog: 28,
             model: 9,
             read_only: false,
+            connection_issue: None,
             cpu: 0,
             adc: [0; 2],
             options: Some(PadOptions {

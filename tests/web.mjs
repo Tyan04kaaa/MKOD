@@ -348,6 +348,141 @@ for (const [usagePage, usage] of [
   assert.deepEqual(device.writes, []);
   await bridge.disconnect();
 }
+// Reproduce the browser connection failure directly after the WebHID picker.
+for (const usagePage of [0xff11, 0xff12]) {
+  const device = hid.create(catalog[2], {
+    analog: 20,
+    collections: [{ usagePage, usage: usagePage === 0xff11 ? 1 : 2 }],
+    firstStatus: true,
+  });
+  hid.requestDevice = async () => [device];
+  const initial = await bridge.connect();
+  assert.equal(initial.pad.readOnly, false);
+  assert.equal(initial.pad.analog, 20);
+  assert.deepEqual(
+    device.packets.slice(0, 2).map((r) => [r.cmd, r.echo, r.length]),
+    [
+      [0, 0x13, 0],
+      [0, 3, 0],
+    ],
+  );
+  assert.deepEqual(device.writes, []);
+  assert.deepEqual(device.commits, []);
+
+  // Corruption during one read is recoverable. Permanent damage is not.
+  device.hook = ({ cmd, echo, frame }) => {
+    if (cmd === 16 && echo !== 3) frame[2] ^= 1;
+  };
+  assert.equal((await bridge.connect()).pad.readOnly, false);
+  device.hook = ({ cmd, frame }) => {
+    if (cmd === 21) frame[2] ^= 1;
+  };
+  const limited = await bridge.connect();
+  assert.equal(limited.pad.readOnly, true);
+  assert.equal(limited.capabilities.liveDepth, false);
+  assert.equal(limited.capabilities.actuation, true);
+  assert.match(limited.pad.connectionIssue, /15\/01.+контрольная сумма/);
+  await assert.rejects(bridge.run({ op: "depth" }));
+  await assert.rejects(bridge.run({ op: "apply", profile: 0, keys: [] }));
+  device.hook = ({ cmd, frame }) => {
+    if (cmd === 16) frame[2] ^= 1;
+  };
+  const noMap = await bridge.connect();
+  assert.equal(noMap.pad.readOnly, true);
+  assert.equal(noMap.capabilities.remap, false);
+  assert.deepEqual(noMap.layers[0], [0, 0, 0]);
+  assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+
+  device.hook = ({ cmd, frame }) => {
+    if (cmd === 0) frame[2] ^= 1;
+  };
+  const sysOnly = await bridge.connect();
+  assert.equal(sysOnly.pad.readOnly, true);
+  assert.equal(sysOnly.pad.model, 0);
+  assert.match(sysOnly.pad.connectionIssue, /DeviceInfo 00\/00/);
+  device.sysPid = 99;
+  await assert.rejects(bridge.connect(), /SysInfo 02\/00/);
+  device.sysPid = 9;
+  device.corrupt = true;
+  device.hook = null;
+  await assert.rejects(
+    bridge.connect(),
+    /O3C · FF1[12]\/2[12] · DeviceInfo 00\/00 · не совпала контрольная сумма/,
+  );
+  assert.equal(device.opened, false);
+  assert.equal(bridge.activeId, null);
+  device.corrupt = false;
+  assert.deepEqual(device.writes, []);
+  assert.deepEqual(device.commits, []);
+
+  // Lose an ACK during Apply. Neither the write nor Save can be retried.
+  const apply = () =>
+    bridge.run({
+      op: "apply",
+      profile: 0,
+      keys: [{ row: 0, col: 0, code: 4, travel: initial.keys[0].travel }],
+    });
+  await bridge.connect();
+  device.hook = ({ cmd, length, frame }) => {
+    if (cmd === 16 && length) frame[2] ^= 1;
+  };
+  await assert.rejects(apply(), /KeyInfo 10\/00/);
+  assert.deepEqual(device.writes, [16]);
+  assert.deepEqual(device.commits, []);
+  device.hook = null;
+  device.records[0][21] = 29;
+  await bridge.connect();
+  device.hook = ({ cmd, frame }) => {
+    if (cmd === 13) frame[2] ^= 1;
+  };
+  await assert.rejects(apply(), /0D\/00/);
+  assert.deepEqual(device.writes, [16, 16]);
+  assert.deepEqual(device.commits, [13]);
+  await bridge.disconnect();
+}
+{
+  const device = hid.create(catalog[2], { analog: 20, headerOnly: true });
+  hid.requestDevice = async () => [device];
+  const state = await bridge.connect();
+  assert.equal(state.pad.readOnly, true);
+  assert.match(state.pad.connectionIssue, /заголовок/);
+  assert.equal(state.pad.options, null);
+  assert.deepEqual(state.rates, []);
+  assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+  assert(state.pad.editable.flat().every((v) => !v));
+  await assert.rejects(bridge.run({ op: "rate", hz: 8000 }));
+  await assert.rejects(bridge.run({ op: "apply", profile: 0, keys: [] }));
+  device.hook = ({ cmd, echo, frame }) => {
+    if (cmd === 16 && echo === 3) frame[21] ^= 1;
+  };
+  await assert.rejects(bridge.connect(), /двумя чтениями/);
+  device.hook = null;
+  // Prefer verified short reports on the very same granted object.
+  device.dualReports = true;
+  device.collections.push({ usagePage: 0xff11, usage: 1 });
+  const full = await bridge.connect();
+  assert.equal(full.board.usagePage, 0xff11);
+  assert.equal(full.pad.readOnly, false);
+  // A partial response appearing during a fresh snapshot blocks all writes.
+  device.headerOnly = false;
+  device.collections.pop();
+  await bridge.connect();
+  device.headerOnly = true;
+  await assert.rejects(
+    bridge.run({
+      op: "apply",
+      profile: 0,
+      keys: [{ row: 0, col: 0, code: 4, travel: full.keys[0].travel }],
+    }),
+  );
+  assert.deepEqual(device.writes, []);
+  assert.deepEqual(device.commits, []);
+  await bridge.disconnect();
+}
+console.log(
+  "O3C initial ACK, checksums, limited views, interface selection and single-shot writes passed",
+);
+
 // Firmware advertises either a linked pair or two independently addressed banks.
 for (const split of [undefined, false, true]) {
   const device = hid.create(catalog[0], { dual: true, split });

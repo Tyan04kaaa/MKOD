@@ -212,28 +212,51 @@ export async function connect(choice) {
       await device.open();
       // O3C v1 may expose both report sizes on the same HID handle.
       // Only retry an initial read on this exact device, never a write.
-      let lastError;
-      for (const iface of matches(device)) {
-        if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
-        keyboard = new wasm.Keyboard(
-          iface.vendorId,
-          iface.productId,
-          iface.usagePage,
-          iface.usage,
-          (reportId, msg) => exchange(device, reportId, msg),
-        );
-        try {
-          const state = JSON.parse(await keyboard.run('{"op":"read"}'));
+      const errors = [];
+      let fallback;
+      try {
+        for (const iface of matches(device)) {
           if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
-          activeId = id;
-          return state;
-        } catch (err) {
-          lastError = err;
-          keyboard.free();
-          keyboard = undefined;
+          keyboard = new wasm.Keyboard(
+            iface.vendorId,
+            iface.productId,
+            iface.usagePage,
+            iface.usage,
+            (reportId, msg) => exchange(device, reportId, msg),
+          );
+          try {
+            const state = JSON.parse(await keyboard.run('{"op":"read"}'));
+            if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
+            // Keep the first usable view while checking a second collection.
+            // Never switch USB objects or re-run a pending edit.
+            if (state.pad?.readOnly) {
+              if (!fallback) {
+                fallback = { keyboard, state };
+                keyboard = undefined;
+              } else {
+                keyboard.free();
+                keyboard = undefined;
+              }
+              continue;
+            }
+            activeId = id;
+            return state;
+          } catch (err) {
+            errors.push(err?.message || String(err));
+            keyboard.free();
+            keyboard = undefined;
+          }
         }
+        if (webIds.get(device) !== id) throw new Error("Клавиатура отключена.");
+        if (!fallback) throw new Error(errors.join("\n"));
+        const { state } = fallback;
+        keyboard = fallback.keyboard;
+        fallback = undefined;
+        activeId = id;
+        return state;
+      } finally {
+        fallback?.keyboard.free();
       }
-      throw lastError;
     } catch (error) {
       await closeDevice();
       throw error;

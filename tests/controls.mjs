@@ -23,7 +23,7 @@ try {
     catalog: models,
     initial: [
       { model: 0, dual: true, split: true },
-      { model: 2, analog: 20, firstAck: true },
+      { model: 2, analog: 20, firstStatus: true },
       { model: 2, analog: 28 },
       { model: 2, analog: 20, modelCode: 3 },
       { model: 0, dual: true },
@@ -174,6 +174,35 @@ try {
   assert.match(await page.innerText("#status"), /Только чтение/);
   assert(await page.isDisabled("#save"));
   assert.deepEqual(await page.evaluate(() => navigator.hid.devices[3].writes), []);
+  await click("#optionsOpen");
+  assert.match(await page.innerText("#diagnostic"), /DeviceInfo 00\/00/);
+  assert(await page.isVisible("#copyDiagnostic"));
+  await click("#close");
+  await page.goto(process.env.SITE || "http://127.0.0.1:48766/");
+  await page.waitForSelector("#connect:enabled");
+  await page.evaluate(() => {
+    navigator.hid.grant = { index: 1 };
+    navigator.hid.devices[1].corrupt = true;
+    navigator.hid.getDevices = async () => [navigator.hid.devices[1]];
+  });
+  await click("#connect");
+  await page.waitForSelector("#copyDiagnostic");
+  assert.match(
+    await page.innerText("#diagnostic"),
+    /WebHID[\s\S]+FF12\/22 · DeviceInfo 00\/00.+контрольная сумма/,
+  );
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text) => {
+          window.copied = text;
+        },
+      },
+    }),
+  );
+  await click("#copyDiagnostic");
+  assert.equal(await page.evaluate(() => window.copied), await page.textContent("#diagnostic"));
+  assert.deepEqual(await page.evaluate(() => navigator.hid.devices[1].writes), []);
   assert.deepEqual(errors, []);
   console.log("O3C v1/v2 controls, presets, profiles, fast mode, FN4 and read-only mode passed");
 } finally {
