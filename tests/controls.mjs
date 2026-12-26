@@ -189,7 +189,7 @@ try {
   await page.waitForSelector("#copyDiagnostic");
   assert.match(
     await page.innerText("#diagnostic"),
-    /WebHID[\s\S]+FF12\/22 · DeviceInfo 00\/00.+контрольная сумма/,
+    /MKOD \d+\.\d+\.\d+ · WebHID[\s\S]+FF12\/22 · DeviceInfo 00\/00.+контрольная сумма/,
   );
   await page.evaluate(() =>
     Object.defineProperty(navigator, "clipboard", {

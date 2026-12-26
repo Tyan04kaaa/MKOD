@@ -267,7 +267,7 @@ function lost(message) {
 function showDiagnostic(text) {
   const box = $("#diagnostic");
   if (!box) return;
-  const version = $(".entry-bottom span:last-child").textContent;
+  const version = $(".entry-bottom > span:last-child").textContent;
   const report = `${version} · ${bridge.desktop ? "HID" : "WebHID"}\n${text}`;
   box.textContent = report;
   const copy = $("#copyDiagnostic");
