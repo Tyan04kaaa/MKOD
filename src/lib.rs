@@ -114,6 +114,7 @@ pub struct PadOptions {
 #[serde(rename_all = "camelCase")]
 pub struct Pad {
     pub analog: u8,
+    pub depth_via_keys: bool,
     pub model: u16,
     pub read_only: bool,
     pub connection_issue: Option<String>,
@@ -202,6 +203,7 @@ pub fn preview(board: Board) -> Snapshot {
         }),
         pad: sayo.then(|| Pad {
             analog: 28,
+            depth_via_keys: false,
             model: 9,
             read_only: false,
             connection_issue: None,

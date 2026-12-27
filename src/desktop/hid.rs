@@ -18,7 +18,8 @@ impl Transport for Native {
             return Err("Неполный запрос USB.".into());
         }
         let mut reply = [0; 1025];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let mut pending_depth = None;
         loop {
             let left = deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -28,6 +29,9 @@ impl Transport for Native {
                 .read_timeout(&mut reply, left)
                 .map_err(|e| format!("Ошибка чтения HID: {e}"))?;
             if n == 0 || left == 0 {
+                if let Some(frame) = pending_depth {
+                    return Ok(frame);
+                }
                 return Err("Нет ответа. Проверьте кабель и закройте другие драйверы.".into());
             }
             if id == 0 {
@@ -51,6 +55,14 @@ impl Transport for Native {
                 continue;
             }
             if n >= 8 && reply[0] == id && reply[1] == bytes[0] && reply[6..8] == bytes[5..7] {
+                if matches!(id, 0x21 | 0x22) && reply[4..8] == [4, 0x40, 0x15, 1] {
+                    if pending_depth.is_none() {
+                        pending_depth = Some(reply[1..n].to_vec());
+                        deadline = deadline
+                            .min(std::time::Instant::now() + std::time::Duration::from_millis(28));
+                    }
+                    continue;
+                }
                 return Ok(reply[1..n].to_vec());
             }
         }

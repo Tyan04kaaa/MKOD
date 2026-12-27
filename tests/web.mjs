@@ -1,6 +1,8 @@
 // Run after tools/build-web.sh. Exercise bridge.js, real WASM and mocked WebHID.
 // Neither a browser nor permission to access physical HID devices is needed.
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { recordSlot, slotFields, slotPlan } from "../dist/library.js";
 import { installHid } from "./hid-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { switches, hubProfile, presetTravel } from "../dist/switches.js";
@@ -40,6 +42,44 @@ const catalog = await bridge.init(() => {
   throw Error("unexpected disconnect");
 });
 assert.equal(catalog.length, 3);
+
+for (const config of catalog.slice(0, 2)) {
+  const device = hid.create(config, { sharedLights: true });
+  hid.requestDevice = async () => [device];
+  const current = await bridge.connect();
+  const bank = { slots: current.profiles.map(() => slotFields(current)), owners: {}, last: 0 };
+  const leds = structuredClone(current.leds);
+  leds[21] = { r: 255, g: 255, b: 255, custom: true };
+  const palette = structuredClone(current.palette);
+  palette[2] = [50, 90, 200];
+  const white = await bridge.run({ op: "apply", profile: 0, keys: [], leds, palette });
+  recordSlot(bank, current, white, isDeepStrictEqual);
+  const next = await bridge.run({ op: "switch", profile: 1 });
+  assert.deepEqual(next.leds, leds);
+  const plan = slotPlan(bank, next, isDeepStrictEqual);
+  assert.deepEqual(plan.edits.leds, current.leds);
+  assert.deepEqual(plan.edits.palette, current.palette);
+  const restored = await bridge.run(plan.edits);
+  assert.deepEqual(restored.leds, current.leds);
+  assert.deepEqual(restored.palette, current.palette);
+  assert.deepEqual(slotPlan(bank, restored, isDeepStrictEqual).expected, {});
+  assert.deepEqual(device.commitSlots, [0]);
+  bank.last = 1;
+  device.switchProfile(0);
+  const hotkey = await bridge.run({ op: "read" });
+  const undo = slotPlan(bank, hotkey, isDeepStrictEqual);
+  assert.deepEqual((await bridge.run(undo.edits)).leds, leds);
+  device.leds[21] = [111, 44, 18, 255]; // Unrelated edit in another app.
+  device.switchProfile(1);
+  const external = await bridge.run({ op: "read" });
+  assert.equal(slotPlan(bank, external, isDeepStrictEqual).edits.leds, undefined);
+  device.switchProfile(2);
+  await assert.rejects(bridge.run(plan.edits));
+  assert.deepEqual(device.leds[21], [111, 44, 18, 255]);
+  assert.deepEqual(device.commitSlots, [0]);
+  await bridge.disconnect();
+}
+console.log("Everglide shared LED and palette restore, external changes and stale slot guard passed");
 
 for (const config of catalog.slice(0, 2)) {
   const device = hid.create(config);
@@ -495,6 +535,66 @@ for (const usagePage of [0xff11, 0xff12]) {
 console.log(
   "O3C initial ACK, checksums, limited views, interface selection and single-shot writes passed",
 );
+
+// O3C v1 can keep returning 0x4004 forever, including when its model ID is
+// missing or its long reports only checksum the header. Never fake zeroes.
+for (const config of [
+  { analog: 20 },
+  { analog: 28 },
+  { analog: 20, headerOnly: true },
+  { analog: 20, emptyInfo: true },
+  { analog: 20, modelCode: 3 },
+  {},
+]) {
+  const device = hid.create(catalog[2], { ...config, alwaysAck: true });
+  hid.requestDevice = async () => [device];
+  const state = await bridge.connect();
+  assert.equal(state.board.usagePage, 0xff12);
+  assert.equal(state.capabilities.remap, true);
+  assert.equal(state.capabilities.liveDepth, !!config.analog);
+  assert.equal(state.pad.depthViaKeys, !!config.analog);
+  assert.equal(state.pad.readOnly, !!(config.headerOnly || config.modelCode || config.emptyInfo));
+  assert.equal(device.commands.filter((c) => c === 21).length, 2);
+  if (config.analog) {
+    const offset = config.analog === 20 ? 12 : 2;
+    assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+    new DataView(device.sensors[2].buffer).setUint16(offset, 3140, true);
+    assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 3140]);
+    assert.equal(device.commands.filter((c) => c === 21).length, 2);
+    new DataView(device.sensors[2].buffer).setUint16(offset, 0xffff, true);
+    await assert.rejects(bridge.run({ op: "depth" }));
+    new DataView(device.sensors[2].buffer).setUint16(offset, 0, true);
+  } else await assert.rejects(bridge.run({ op: "depth" }));
+  assert.deepEqual(device.writes, []);
+  assert.deepEqual(device.commits, []);
+  const write = () => bridge.run({
+    op: "apply", profile: 0,
+    keys: [{ row: 0, col: 0, code: 4, travel: state.keys[0].travel }],
+  });
+  if (state.pad.readOnly) {
+    await assert.rejects(write());
+    assert.deepEqual(device.writes, []);
+  } else {
+    assert.equal((await write()).keys[0].code, 4);
+    assert.deepEqual(device.commits, [13]);
+  }
+  await bridge.disconnect();
+}
+{
+  const device = hid.create(catalog[2], { analog: 20, ackBeforeDepth: true });
+  hid.requestDevice = async () => [device];
+  const state = await bridge.connect();
+  assert.equal(state.pad.depthViaKeys, false);
+  assert.equal(device.commands.filter((c) => c === 21).length, 1);
+  device.ackBeforeDepth = false;
+  device.alwaysAck = true;
+  assert.deepEqual(await bridge.run({ op: "depth" }), [0, 1250, 0]);
+  device.records[1][4] = 0;
+  await assert.rejects(bridge.connect(), /раскладка/);
+  assert.deepEqual(device.writes, []);
+  await bridge.disconnect();
+}
+console.log("Permanent O3C 4004, delayed samples and per-key raw_um fallback passed");
 
 // Firmware advertises either a linked pair or two independently addressed banks.
 for (const split of [undefined, false, true]) {

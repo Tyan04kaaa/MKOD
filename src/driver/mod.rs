@@ -124,6 +124,10 @@ pub enum Command {
     },
     Apply {
         profile: u8,
+        // A slot change may need to re-select settings shared by firmware.
+        // Validate and verify those edits normally, without a flash commit.
+        #[serde(default)]
+        transient: bool,
         keys: Vec<Change>,
         #[serde(default)]
         codes: Vec<CodeChange>,

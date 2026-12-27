@@ -6,7 +6,7 @@ import {
   diodeMarkup,
   stripMarkup,
 } from "./boards.js";
-import { macroEditor, packProfile, unpackProfile } from "./library.js";
+import { macroEditor, packProfile, unpackProfile, slotFields, recordSlot, slotPlan } from "./library.js";
 import * as bridge from "./bridge.js";
 import { icon } from "./icons.js";
 import { encodeGLB, modelFileName } from "./glb.js";
@@ -150,6 +150,8 @@ window.addEventListener("storageError", (e) => notify(e.detail, true));
 const profileID = (b) => [b.vendorId, b.productId, b.boardId].join(".");
 const localKey = (s) => "mkod.profile." + profileID(s.board) + "." + s.profile;
 const profileNames = (b) => "mkod.names." + profileID(b);
+const lastPadSlot = (s) => "mkod.pad.slot." + profileID(s.board);
+const pendingSlots = new Map();
 function remember(state, replace = true) {
   if (state.pad?.readOnly) return;
   try {
@@ -185,16 +187,156 @@ async function readTuning(s) {
       s.tuning = await bridge.run({ op: "optionsRead" });
     } catch {}
 }
+
+// The firmware may share some data across hardware slots. On the first
+// confirmed edit, take a baseline for *each* slot before touching that data.
+// Never infer a previously unseen slot's values from the one being edited.
+const bankKey = (s) =>
+  ["mkod.slots.v1", profileID(s.board), s.firmware, s.protocol, s.profiles.length,
+    s.lower ? "split" : "linked"].join(".");
+function readBank(s) {
+  if (s.pad || s.profiles.length < 2) return null;
+  const raw = bridge.storage.getItem(bankKey(s));
+  if (!raw) return null;
+  const bank = JSON.parse(raw);
+  if (!Array.isArray(bank?.slots) || bank.slots.length !== s.profiles.length ||
+      !bank.slots.every((p) => p && typeof p === "object") || !bank.owners)
+    throw Error("Локальные данные слотов повреждены. Запись остановлена.");
+  return bank;
+}
+function storeBank(s, bank) {
+  bridge.storage.setItem(bankKey(s), JSON.stringify(bank));
+}
+function slotNotice(s) {
+  if (s.pad || s.profiles.length < 2) return "";
+  if (bridge.storage.getItem(bankKey(s))) return " Общие параметры переключаются, пока MKOD подключён.";
+  return " При первой записи MKOD по очереди прочитает слоты и вернётся в текущий. Не переключайте профиль до окончания проверки.";
+}
+async function prepareSlots() {
+  if (saved.pad) {
+    // These are local slots over a single hardware slot. Capture the original
+    // before the first edit, not the other slot's most recent Apply.
+    if (!saved.pad.readOnly)
+      saved.profiles.forEach((_, profile) => remember({ ...saved, profile }, false));
+    return;
+  }
+  if (saved.profiles.length < 2 || readBank(saved)) return;
+  const id = bridge.activeId, first = saved.profile;
+  const slots = [];
+  const read = async (profile) => {
+    if (bridge.activeId !== id || !isHardware()) throw Error("Устройство изменилось.");
+    const state = await bridge.run({ op: "switch", profile });
+    await readTuning(state);
+    if (state.profile !== profile || bankKey(state) !== bankKey(saved) ||
+        (saved.tuning && !state.tuning)) throw Error("Не удалось проверить профиль.");
+    return state;
+  };
+  let current, attempted;
+  try {
+    for (let i = 0; i < saved.profiles.length; i++) {
+      if (i === first) continue;
+      attempted = i;
+      setText("#status span", "Чтение профиля " + (i + 1) + "…");
+      slots[i] = slotFields(await read(i));
+    }
+  } catch (error) {
+    // A failed Switch may have moved the keyboard and cleared the driver's
+    // cached snapshot. Return only from a slot that we selected ourselves.
+    if (id === bridge.activeId && isHardware() &&
+        (await bridge.run({ op: "read" })).profile === attempted) await read(first);
+    throw error;
+  }
+  current = await read(first);
+  setText("#status span", "Обмен по USB…");
+  if (!current || !equal(slotFields(current), slotFields(saved)))
+    throw Error("Настройки изменились при чтении слотов. Обновите профиль.");
+  slots[first] = slotFields(current);
+  storeBank(saved, { slots, owners: {}, last: first });
+}
+function confirmedSlot(before, after) {
+  if (after.pad) {
+    if (!after.pad.readOnly) bridge.storage.setItem(lastPadSlot(after), String(after.profile));
+    return;
+  }
+  if (before.profile !== after.profile || bankKey(before) !== bankKey(after))
+    throw Error("Во время записи профиль изменился.");
+  const bank = readBank(after);
+  if (bank) {
+    recordSlot(bank, before, after, equal);
+    storeBank(after, bank);
+  }
+}
+async function showSlot(state, fromKeyboard = false) {
+  const id = bridge.activeId, profile = state.profile;
+  const bank = readBank(state);
+  let manual, hz;
+  if (bank) {
+    const plan = slotPlan(bank, state, equal);
+    ({ manual, hz } = plan);
+    const { edits, expected, tuning } = plan;
+    const check = () => {
+      if (!isHardware() || id !== bridge.activeId || state.profile !== profile ||
+          bankKey(state) !== bankKey(saved)) throw Error("Профиль изменился во время переключения.");
+    };
+    check();
+    if (Object.keys(expected).some((field) => field !== "tuning")) {
+      const prev = state.tuning;
+      state = await bridge.run(edits);
+      check();
+      if (prev) state.tuning = prev;
+    }
+    if (tuning) {
+      state.tuning = await bridge.run({ op: "optionsSet", profile, before: state.tuning, next: tuning });
+      check();
+    }
+    const result = slotFields(state);
+    if (Object.keys(expected).some((k) => !equal(result[k], expected[k])))
+      throw Error("Клавиатура не подтвердила настройки профиля.");
+    bank.last = profile;
+    storeBank(state, bank);
+  }
+  if (fromKeyboard && changed())
+    pendingSlots.set(saved.profile, { before: slotFields(saved), draft: structuredClone(draft) });
+  load(state, true);
+  const pending = pendingSlots.get(profile);
+  if (pending) {
+    pendingSlots.delete(profile);
+    if (!equal(pending.before, slotFields(saved)))
+      return notify("Профиль изменился на плате. Проверьте его перед редактированием.", true);
+    draft = pending.draft;
+    draft.profiles = saved.profiles;
+    render();
+    notify("Возвращены неприменённые правки этого профиля.");
+  } else if (hz) {
+    draft.hz = hz;
+    bar();
+    notify("Чтобы вернуть " + hz + " Гц, нажмите «Применить». Потребуется переподключение USB.");
+  } else if (manual) {
+    notify("Проверьте модель свитча. Плата не подтвердила параметры для автоматической смены.", true);
+  } else if (fromKeyboard) notify("Активный профиль · " + state.profiles[profile]);
+}
+// Connecting stays read-only. After an offline slot change the board may
+// still hold the last globally saved colours. Offer an explicit restore.
+function offerSlot(state) {
+  if (state.pad) return;
+  const bank = readBank(state);
+  if (!bank) return;
+  const { expected, hz } = slotPlan(bank, state, equal);
+  if (!Object.keys(expected).length && !hz) return;
+  confirmAction(
+    "Вернуть настройки профиля?",
+    state.profiles[state.profile] + " · На плате остались общие параметры другого слота. Вернуть сохранённые в MKOD настройки текущего профиля?",
+    "Восстановить",
+    () => working(() => showSlot(state), true),
+  );
+}
 async function selectSlot(profile) {
   if (!online) return useDemo(draft.board, profile);
-  const old = structuredClone(saved);
-  await readTuning(old);
-  // Keep an up-to-date local mirror for offline restore; the device is still
-  // the source of truth for hardware profile data.
-  remember(old, true);
+  remember(saved, false);
   const state = await bridge.run(isSayo() ? { op: "read" } : { op: "switch", profile });
-  if (state.pad) state.profile = profile;
   await readTuning(state);
+  if (!state.pad) return showSlot(state);
+  state.profile = profile;
   load(state, true);
   if (!state.pad?.readOnly) loadLocal();
 }
@@ -508,10 +650,16 @@ function connectDevice(choice) {
         return;
       }
       await readTuning(data);
+      pendingSlots.clear();
+      if (data.pad && !data.pad.readOnly) {
+        const slot = Number(bridge.storage.getItem(lastPadSlot(data)));
+        if (Number.isInteger(slot) && slot >= 0 && slot < data.profiles.length) data.profile = slot;
+      }
       load(data, true);
       $("#toast").hidden = true;
       if (data.pad?.readOnly)
         notify("O3C · только чтение. Причина и диагностика доступны в разделе «Устройство».", true);
+      else offerSlot(data);
       rescan = true;
     }),
   );
@@ -569,7 +717,7 @@ function chooseRate() {
         }
         confirmAction(
           "Установить " + hz + " Гц?",
-          draft.board.name + ". Дождитесь повторного подключения по USB.",
+          draft.board.name + ". Дождитесь повторного подключения по USB." + slotNotice(draft),
           "Изменить",
           () => setRate(hz),
         );
@@ -587,6 +735,8 @@ async function writeRate(hz) {
     notify("Для смены частоты оставьте подключённой одну клавиатуру этой модели.", true);
     return;
   }
+  const previous = saved;
+  await prepareSlots();
   changingRate = true;
   try {
     await bridge.run({ op: "rate", hz });
@@ -606,6 +756,7 @@ async function writeRate(hz) {
         load(state, true, true);
         rescan = true;
         if (state.hz === hz) {
+          confirmedSlot(previous, saved);
           remember(saved);
           notify("Частота подтверждена · " + hz + " Гц");
         } else notify("Изменение не подтверждено. Клавиатура сообщает " + state.hz + " Гц.", true);
@@ -779,6 +930,7 @@ function padSettings() {
   dialog(
     "SayoDevice O3C",
     `<p>Модель ${hex(model)} · ${online ? "v" + draft.firmware : "Демо"} · ${analog ? "Analog Key " + (analog === 20 ? "v1" : "v2") : "Базовые назначения"}</p>
+    <p>${draft.pad.depthViaKeys ? "Тест хода использует данные Analog Key каждой клавиши." : !draft.capabilities.liveDepth ? "Прошивка не передала данные для теста хода." : "Доступен тест трёх датчиков."}</p>
     ${performanceNote()}
     ${cpu && adc.some(Boolean) ? `<p>Частоты АЦП · ${adc.map((a) => (a / 1e6).toLocaleString("ru") + " МГц").join(" / ")}</p>` : ""}
     ${readOnly ? "<p>Запись заблокирована. Доступны только считанные параметры.</p>" + diagnostic : ""}
@@ -829,7 +981,7 @@ function openOptions() {
     dialog(
       "Настройки устройства",
       `<div class="preset-fields"><label>Сон подсветки, мин<input type="number" min="0" max="120" value="${before.sleep}" id="sleepTime"></label></div>
-      <p class="tool-note">Ноль отключает таймер. MKOD запомнит общие параметры платы для текущего профиля.</p>
+      <p class="tool-note">Ноль отключает таймер. MKOD запомнит эти параметры для текущего профиля.${online ? slotNotice(draft) : ""}</p>
       <label class="option">Фильтр дрожания ${switchButton("shake", shake, "Фильтр дрожания")}</label>
       <p>Снижает вероятность повторных срабатываний при небольших колебаниях клавиши.</p>
       <div class="dialog-buttons"><button class="primary" disabled id="optionsSave">${online ? "Записать" : "Сохранить"}</button></div>`,
@@ -852,7 +1004,11 @@ function openOptions() {
       const next = { sleep: +sleep.value, shake };
       close();
       working(async () => {
-        if (online) await bridge.run({ op: "optionsSet", before, next, profile: draft.profile });
+        if (online) {
+          await prepareSlots();
+          await bridge.run({ op: "optionsSet", before, next, profile: draft.profile });
+          confirmedSlot({ ...saved, tuning: before }, { ...saved, tuning: next });
+        }
         else demoStorage().setItem(store, JSON.stringify(next));
         saved.tuning = structuredClone(next);
         draft.tuning = structuredClone(next);
@@ -925,7 +1081,7 @@ $("#optionsOpen").onclick = openOptions;
 function chooseProfile() {
   dialog(
     "Профили",
-    `<p>${online ? (isSayo() ? "Четыре локальных профиля O3C. Запись только после «Применить»." : "Слот переключится на плате. Если общие настройки отличаются, MKOD загрузит их для проверки перед записью.") : "Профили деморежима хранятся отдельно от устройства."}</p>` +
+    `<p>${online ? (isSayo() ? "Четыре локальных профиля O3C. Запись только после «Применить»." : "При переключении здесь или клавишами P1–P4 MKOD возвращает подсветку и общие настройки выбранного слота. Для этого оставьте MKOD открытым и подключённым.") : "Профили деморежима хранятся отдельно от устройства."}</p>` +
       draft.profiles
         .map(
           (name, i) =>
@@ -1007,6 +1163,7 @@ function refresh() {
       const fresh = await bridge.run({ op: "read" });
       await readTuning(fresh);
       load(fresh, true, true);
+      offerSlot(fresh);
     }),
   );
 }
@@ -1111,10 +1268,12 @@ function save() {
   ].filter(Boolean);
   confirmAction(
     "Записать в клавиатуру?",
-    `${draft.board.name} · ${draft.profiles[draft.profile]}. ${parts.join(" · ")}. Дождитесь проверки записи, не отключая USB.`,
+    `${draft.board.name} · ${draft.profiles[draft.profile]}. ${parts.join(" · ")}. Дождитесь проверки записи, не отключая USB.${slotNotice(draft)}`,
     "Записать",
     () =>
       working(async () => {
+        const previous = saved;
+        await prepareSlots();
         const before = tuning ? await bridge.run({ op: "optionsRead" }) : null;
         if (before && saved.tuning && !equal(before, saved.tuning))
           throw Error("Параметры платы изменились. Обновите данные.");
@@ -1140,6 +1299,7 @@ function save() {
             next: tuning,
           });
         load(result, true, true, draft);
+        confirmedSlot(previous, saved);
         remember(saved);
         if (hz) return writeRate(hz);
         notify("Изменения записаны и проверены");
@@ -2551,32 +2711,10 @@ async function chooseSystem(mode) {
     render();
     return;
   }
-  if (!online) {
-    draft.system_mode = mode;
-    systemTab = target;
-    render();
-    notify("Системная раскладка изменена. Сохраните профиль.");
-    return;
-  }
-  guard(() =>
-    working(async () => {
-      const state = await bridge.run({
-        op: "apply",
-        profile: draft.profile,
-        keys: [],
-        codes: [],
-        system: mode,
-        light: null,
-        palette: null,
-        leds: null,
-      });
-      load(state, true, true);
-      remember(saved);
-      systemTab = target;
-      render();
-      notify("Системная раскладка переключена");
-    }, true),
-  );
+  draft.system_mode = mode;
+  systemTab = target;
+  render();
+  notify("Системная раскладка изменена. Сохраните профиль.");
 }
 function customPanel() {
   const idxs = [...selection];
@@ -3416,32 +3554,27 @@ function showDepth(values) {
     $("#gauge").style.width = Math.min(100, (depth * 100) / measured[index].range) + "%";
 }
 async function watchHardwareProfile() {
-  if (
-    profileWatcher ||
-    !isHardware() ||
-    isSayo() ||
-    busy ||
-    calBusy ||
-    calRunning ||
-    document.hidden ||
-    $("#modal").open ||
-    !saved?.profiles?.length
-  )
-    return;
+  const session = sessionId, id = bridge.activeId;
+  const ready = () => session === sessionId && id === bridge.activeId &&
+    isHardware() && !isSayo() && !busy && !calBusy && !calRunning &&
+    !$("#modal").open && saved?.profiles?.length;
+  if (profileWatcher || !ready()) return;
   profileWatcher = true;
   try {
     const active = await bridge.run({ op: "activeProfile" });
-    if (active.profile === saved.profile) return;
-    // P1–P4 switch slots inside the keyboard. Preserve any draft from the
-    // previous slot locally, then read the actual newly selected firmware slot.
-    remember(draft, true);
-    const state = await bridge.run({ op: "read" });
-    if (modelId(state.board) !== modelId(saved.board)) return;
-    await readTuning(state);
-    load(state, true);
-    notify(`Клавиатура переключила профиль: ${state.profiles[state.profile]}`);
+    if (!ready() || active.profile === saved.profile) return;
+    // Let a burst of Fn keys settle. Do not send an edit for a skipped slot.
+    await delay(85);
+    if (!ready()) return;
+    await working(async () => {
+      const state = await bridge.run({ op: "read" });
+      if (id !== bridge.activeId || session !== sessionId || state.profile === saved.profile ||
+          modelId(state.board) !== modelId(saved.board)) return;
+      await readTuning(state);
+      await showSlot(state, true);
+    }, true);
   } catch (e) {
-    if (isHardware()) lost(errorText(e));
+    if (ready()) lost(errorText(e));
   } finally {
     profileWatcher = false;
   }
@@ -3462,7 +3595,9 @@ async function monitor() {
       showDepth(values);
       await new Promise((resolve) => setTimeout(resolve, 8));
     } catch (e) {
-      if (token === capture) lost(errorText(e));
+      if (token === capture && isSayo() && isHardware()) {
+        notify("Не удалось прочитать ход клавиш. Обновите данные, чтобы повторить тест.", true);
+      } else if (token === capture) lost(errorText(e));
       return;
     }
   }
@@ -3603,7 +3738,7 @@ $("#details").onclick = () => {
           : ""
       }
     </dl>
-    <p>MKOD 0.7.2 · ${bridge.desktop ? "HID" : "WebHID"}</p>
+    <p>MKOD 0.7.3 · ${bridge.desktop ? "HID" : "WebHID"}</p>
     ${online ? '<button id="disconnect">Отключить устройство</button>' : ""}`,
   );
   if (online) $("#disconnect").onclick = returnHome;
@@ -3616,6 +3751,7 @@ document.addEventListener("visibilitychange", () => {
     if (!calRunning) capture++;
   } else {
     scanDevices();
+    watchHardwareProfile();
     if (tab === "test" && isHardware() && !busy) monitor();
   }
 });

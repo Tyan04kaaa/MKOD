@@ -112,8 +112,19 @@ impl Address {
                 "не совпала контрольная сумма (длина 0x{raw:04X}, отчёт {size} байт)."
             )));
         }
+        // Some O3C versions do not implement the batched live poll. Only
+        // this read may return "no sample". No write can use this status.
+        if self.command == 0x15 && self.index == 1 && raw == 0x4004 {
+            return Ok(Reply {
+                bytes: Vec::new(),
+                header_only,
+            });
+        }
         if raw == 0x4004 {
             return Err(self.error("короткий ответ 0x4004 без данных."));
+        }
+        if self.command == 0x15 && length == 4 {
+            return Err(self.error("пустой пакет датчиков."));
         }
         if raw & !0x03ff != 0 {
             return Err(self.error(format!("флаги ответа 0x{raw:04X}.")));

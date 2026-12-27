@@ -50,17 +50,26 @@ fn depths(data: &[u8]) -> Result<[u16; 3]> {
     Ok(values)
 }
 
-// On affected FF12 devices, compare stable fields only. Live depth and
-// uptime vary. All other commands require a verified checksum, even in the UI.
+// On affected FF12 devices, compare stable fields only. Live depth, raw
+// sensor samples and uptime vary. This path never permits writes.
 fn consistent(command: u8, a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && match command {
             0 => a.len() >= 4 && a[..4] == b[..4] && a.get(12..) == b.get(12..),
             2 => a.len() >= 16 && a[12..16] == b[12..16],
             16 => a.len() == 56 && a == b,
+            20 | 28 => decode_travel(command, a).is_some() && sensor_equal(command, a, b),
             21 => depths(a).is_ok() && depths(b).is_ok(),
             _ => false,
         }
+}
+
+// The SDK exposes raw_um independently in each AnalogKeyInfo record.
+// raw_data is ADC output, not a distance. Never synthesize missing samples.
+fn sensor_depth(cmd: u8, data: &[u8]) -> Option<u16> {
+    decode_travel(cmd, data)?;
+    let um = u16_at(data, if cmd == 20 { 12 } else { 2 });
+    (um <= 8000).then_some(um)
 }
 
 fn binding(data: &[u8]) -> Option<u16> {
@@ -103,19 +112,22 @@ impl<T: Transport> Sayo<T> {
     ) -> Result<Vec<u8>> {
         let address = Address::new(self.board.usage_page, command, index);
         let (data, retries): (&[u8], [u8; 2]) = match command {
-            // O3C depth is a separate live-poll command: echo 0x12 and one
-            // zero byte. The config-style empty 0x13 request gets bare 0x4004.
+            // Live polling has a different echo and a one-byte payload.
             0x15 if index == 1 => (&[0], [0x12, 0x12]),
             0 | 2 | 3 | 16 | 17 | 20 | 28 => (&[], [0x13, 0x03]),
             _ => return Err(UNSUPPORTED.into()), // in particular, never repeat Save
         };
         let mut previous: Option<Vec<u8>> = None;
         let mut first_error = None;
+        let mut no_sample = false;
         for (attempt_index, attempt) in retries.into_iter().enumerate() {
             let result = self
                 .exchange(address, attempt, data)
                 .await
                 .and_then(|reply| {
+                    if command == 0x15 && reply.bytes.is_empty() {
+                        return Ok(reply); // Only validated 0x4004 from 15/01.
+                    }
                     if command == 0x15 {
                         depths(&reply.bytes).map_err(|e| address.error(e))?;
                     }
@@ -125,6 +137,12 @@ impl<T: Transport> Sayo<T> {
                     Ok(reply)
                 });
             match result {
+                Ok(reply) if command == 0x15 && reply.bytes.is_empty() => {
+                    if no_sample {
+                        return Ok(Vec::new());
+                    }
+                    no_sample = true;
+                }
                 Ok(Reply {
                     bytes,
                     header_only: false,
@@ -163,10 +181,11 @@ impl<T: Transport> Sayo<T> {
                 }
             }
         }
-        Err(address.error("нет двух согласованных ответов с полной длиной."))
+        Err(first_error
+            .unwrap_or_else(|| address.error("нет двух согласованных ответов с полной длиной.")))
     }
 
-    // All optional records and every readback after a write require a full checksum.
+    // Every readback after a write requires a full checksum.
     async fn checked(&mut self, command: u8, index: u8) -> Result<Vec<u8>> {
         let mut issue = None;
         let bytes = self.query(command, index, &mut issue).await?;
@@ -176,7 +195,18 @@ impl<T: Transport> Sayo<T> {
         }
     }
 
+    async fn sample(&mut self, command: u8, index: u8, limited: bool) -> Result<Vec<u8>> {
+        if limited {
+            self.query(command, index, &mut None).await
+        } else {
+            self.checked(command, index).await
+        }
+    }
+
     async fn write(&mut self, command: u8, index: u8, data: &[u8]) -> Result<()> {
+        if !matches!(command, 3 | 13 | 16 | 17 | 20 | 28) {
+            return Err(UNSUPPORTED.into());
+        }
         let address = Address::new(self.board.usage_page, command, index);
         let reply = self.exchange(address, 0x13, data).await?;
         if reply.header_only {
@@ -234,16 +264,6 @@ impl<T: Transport> Sayo<T> {
                 ))
             });
         }
-        let depth = self.query(0x15, 1, &mut issue).await;
-        // A positively identified board may show verified settings even if
-        // its firmware has no supported live-depth format. Never enable writes.
-        if let Err(e) = &depth {
-            if !confirmed || issue.is_some() {
-                return Err(e.clone());
-            }
-            issue = Some(e.clone());
-        }
-
         let mut view = preview(self.board);
         view.firmware = if info.len() < 4 {
             "—".into()
@@ -252,13 +272,14 @@ impl<T: Transport> Sayo<T> {
         };
         view.protocol = "2".into();
         view.capabilities = CAPABILITIES;
-        view.capabilities.live_depth = depth.is_ok();
+        view.capabilities.live_depth = false;
         view.leds.clear();
         view.effects = 0;
         view.rates.clear();
         view.hz = 0;
         let mut pad = Pad {
             analog: 0,
+            depth_via_keys: false,
             model,
             read_only: true,
             connection_issue: None,
@@ -285,7 +306,7 @@ impl<T: Transport> Sayo<T> {
         for (i, key) in view.keys.iter_mut().enumerate() {
             let data = match self.query(0x10, i as u8, &mut issue).await {
                 Ok(data) => data,
-                Err(e) if confirmed && depth.is_ok() && issue.is_none() => {
+                Err(e) if confirmed && issue.is_none() => {
                     // Verified board and depth, but no usable mappings. Show
                     // the tester alone, never the demo's default bindings.
                     issue = Some(e);
@@ -311,16 +332,6 @@ impl<T: Transport> Sayo<T> {
             key.mappable = pad.editable[0][i];
             records.push(data);
         }
-        pad.read_only = issue.is_some();
-        pad.connection_issue = issue;
-        if pad.read_only {
-            for layer in &mut pad.editable {
-                layer.fill(false);
-            }
-            for key in &mut view.keys {
-                key.mappable = false;
-            }
-        }
         if !view.capabilities.remap {
             for key in &mut view.keys {
                 key.code = 0;
@@ -330,6 +341,19 @@ impl<T: Transport> Sayo<T> {
             }
             records.clear();
         }
+        // Live telemetry is optional. In particular, a permanent 4004 on
+        // 15/01 must not veto the three independently verified KeyInfo rows.
+        let no_batch = match self.query(0x15, 1, &mut issue).await {
+            Ok(data) if data.is_empty() => true,
+            Ok(_) => {
+                view.capabilities.live_depth = true;
+                false
+            }
+            Err(e) => {
+                issue.get_or_insert(e);
+                false
+            }
+        };
         let mut options = Vec::new();
         if api.contains(&3)
             && let Ok(b) = self.checked(3, 0).await
@@ -342,7 +366,7 @@ impl<T: Transport> Sayo<T> {
                 && b[23] <= 3
             {
                 view.hz = hz;
-                if !pad.read_only && b[23] > 0 {
+                if issue.is_none() && b[23] > 0 {
                     view.rates = USB[..=b[23] as usize].to_vec();
                     view.rates.sort_unstable_by(|a, b| b.cmp(a));
                 }
@@ -352,14 +376,16 @@ impl<T: Transport> Sayo<T> {
         let mut sensors = Vec::new();
         let cmd = if api.contains(&28) {
             28
-        } else if api.contains(&20) && ver < 120 {
+        } else if ver < 120
+            && (api.contains(&20) || (no_batch && api.is_empty() && records.len() == 3))
+        {
             20
         } else {
             0
         };
         if cmd != 0 {
             for i in 0..3 {
-                let Ok(data) = self.checked(cmd, i).await else {
+                let Ok(data) = self.query(cmd, i, &mut issue).await else {
                     break;
                 };
                 let Some((t, range)) = decode_travel(cmd, &data) else {
@@ -368,7 +394,15 @@ impl<T: Transport> Sayo<T> {
                 sensors.push((data, t, range));
             }
             if sensors.len() == 3 {
+                if !api.contains(&cmd) {
+                    issue.get_or_insert_with(|| "Версия Analog Key не объявлена платой.".into());
+                }
                 pad.analog = cmd;
+                pad.depth_via_keys = no_batch
+                    && sensors
+                        .iter()
+                        .all(|(b, _, _)| sensor_depth(cmd, b).is_some());
+                view.capabilities.live_depth |= pad.depth_via_keys;
                 view.capabilities.actuation = true;
                 view.capabilities.rapid_trigger = true;
                 view.capabilities.dead_zones = true;
@@ -379,6 +413,21 @@ impl<T: Transport> Sayo<T> {
                 }
             } else {
                 sensors.clear();
+            }
+        }
+        if !view.capabilities.remap && !view.capabilities.live_depth && !view.capabilities.actuation
+        {
+            return Err(issue.unwrap_or_else(|| UNSUPPORTED.to_string()));
+        }
+        pad.read_only = issue.is_some();
+        pad.connection_issue = issue;
+        if pad.read_only {
+            view.rates.clear();
+            for layer in &mut pad.editable {
+                layer.fill(false);
+            }
+            for key in &mut view.keys {
+                key.mappable = false;
             }
         }
         let mut lamps = Vec::new();
@@ -491,12 +540,26 @@ impl<T: Transport> Sayo<T> {
                 if !view.capabilities.live_depth {
                     return Err(UNSUPPORTED.into());
                 }
-                let data = if view.pad.as_ref().is_some_and(|p| p.read_only) {
-                    self.query(0x15, 1, &mut None).await?
-                } else {
-                    self.checked(0x15, 1).await?
-                };
-                return Ok(json!(depths(&data)?));
+                let pad = view.pad.as_ref().ok_or(STALE)?;
+                let (cmd, limited) = (pad.analog, pad.read_only);
+                if !pad.depth_via_keys {
+                    let data = self.sample(0x15, 1, limited).await?;
+                    if !data.is_empty() {
+                        return Ok(json!(depths(&data)?));
+                    }
+                }
+                if !matches!(cmd, 20 | 28) {
+                    return Err("В этой версии O3C нет доступного теста датчиков.".into());
+                }
+                let mut values = [0; 3];
+                for (i, v) in values.iter_mut().enumerate() {
+                    let data = self.sample(cmd, i as u8, limited).await?;
+                    *v = sensor_depth(cmd, &data).ok_or(UNSUPPORTED)?;
+                }
+                if let Some(pad) = self.state.as_mut().and_then(|s| s.view.pad.as_mut()) {
+                    pad.depth_via_keys = true;
+                }
+                return Ok(json!(values));
             }
             Command::Rate { hz } => {
                 let view = &self.state.as_ref().ok_or(STALE)?.view;
@@ -514,6 +577,7 @@ impl<T: Transport> Sayo<T> {
             }
             Command::Apply {
                 profile: 0,
+                transient: false,
                 keys,
                 codes,
                 system: None,

@@ -27,6 +27,9 @@ try {
       { model: 2, analog: 28 },
       { model: 2, analog: 20, modelCode: 3 },
       { model: 0, dual: true },
+      { model: 0, dual: true, split: true, sharedLights: true, sharedLayers: true },
+      { model: 2, analog: 20, alwaysAck: true, headerOnly: true },
+      { model: 2, analog: 20, alwaysAck: true },
     ],
   });
   const go = async (i) => {
@@ -149,6 +152,80 @@ try {
     false,
   );
   console.log("Linked pair uses only advertised commands");
+  // No independent firmware LED pages here, including the five space positions.
+  await page.evaluate(() => localStorage.clear());
+  await go(5);
+  const onBoard = () => page.evaluate(() => {
+    const d = navigator.hid.devices[5];
+    return [d.profile, d.leds[110], d.lower[110], d.strip[36][3], d.colors.get(0)?.[2],
+      d.sleep, d.layers[1][2], d.commitSlots];
+  });
+  const hotkey = async (slot) => {
+    await page.evaluate((slot) => navigator.hid.devices[5].switchProfile(slot), slot);
+    await page.waitForFunction((slot) => document.querySelector("#status.online") &&
+      document.querySelector("#profile span:nth-child(2)")?.textContent === "Профиль " + (slot + 1), slot);
+  };
+  const white = [255, 255, 255, 255], mint = [187, 239, 105, 255];
+  await field("#n-act", "1.25");
+  await click("nav [data-tab=custom]");
+  await click("#clearSel");
+  await click('[data-layer="1"]');
+  await click('.key[data-index="2"]');
+  await click('[data-pick-code="4"]');
+  await click("nav [data-tab=light]");
+  await field("#n-brightness", "65");
+  await click('[data-ink="#ffffff"]');
+  await click("#fillAll");
+  await click('[data-area="1"]');
+  await click("#fillAll");
+  await saved();
+  await click("#optionsOpen");
+  await field("#sleepTime", "12");
+  await click("#optionsSave");
+  await page.waitForSelector("#status.online");
+  const one = [0, white, white, 255, 65, 12, 4, [0, 0, 0]];
+  assert.deepEqual(await onBoard(), one);
+  await slot(1);
+  assert.equal(await page.inputValue("#n-act"), "1,50");
+  let other = await onBoard();
+  assert.equal(other[1][3], 0);
+  assert.equal(other[2][3], 0);
+  assert.deepEqual(other.slice(3), [0, 35, 5, models[0].keys[2].code, [0, 0, 0]]);
+  await click("nav [data-tab=light]");
+  await click('[data-ink="#69efbb"]');
+  await click("#fillAll");
+  await saved();
+  const two = [1, mint, mint, ...other.slice(3, 7), [0, 0, 0, 1]];
+  assert.deepEqual(await onBoard(), two);
+  await hotkey(0);
+  one[7].push(1);
+  assert.deepEqual(await onBoard(), one);
+  assert.equal(await page.inputValue("#n-act"), "1,25");
+  await click("nav [data-tab=light]");
+  await click('[data-ink="#ff5d8f"]');
+  await click("#fillAll"); // unsaved. It must not become a profile's stored colour.
+  await hotkey(1);
+  assert.deepEqual(await onBoard(), two);
+  await hotkey(0);
+  assert.deepEqual(await onBoard(), one);
+  assert(await page.isEnabled("#undo"));
+  await click("#undo");
+  await slot(1);
+  assert.deepEqual(await onBoard(), two);
+  await slot(3);
+  assert.equal((await onBoard())[1][3], 0);
+  await slot(0);
+  assert.deepEqual(await onBoard(), one);
+  await click("#exit");
+  await page.waitForSelector("#entry");
+  await page.evaluate(() => navigator.hid.devices[5].switchProfile(1));
+  await click("#connect");
+  await page.waitForSelector("#yes");
+  assert.deepEqual(await onBoard(), [1, ...one.slice(1)]);
+  await click("#yes");
+  await page.waitForSelector("#status.online");
+  assert.deepEqual(await onBoard(), two);
+  console.log("Shared RGB, brightness, strip, travel, layers and sleep restored without flash commits");
   await go(1);
   await field("#n-act", "1.25");
   assert.equal(await page.inputValue("#n-release"), "1,20");
@@ -204,6 +281,18 @@ try {
   assert.match(await page.innerText("#diagnostic"), /DeviceInfo 00\/00/);
   assert(await page.isVisible("#copyDiagnostic"));
   await click("#close");
+  for (const [index, limited] of [[6, true], [7, false]]) {
+    await go(index);
+    assert.equal((await page.innerText("#status")).includes("Только чтение"), limited);
+    await click("nav [data-tab=test]");
+    await page.waitForFunction(() => document.querySelector("#current")?.textContent === "1,250");
+    await page.evaluate((index) => {
+      new DataView(navigator.hid.devices[index].sensors[1].buffer).setUint16(12, 2400, true);
+    }, index);
+    await page.waitForFunction(() => document.querySelector("#current")?.textContent === "2,400");
+    assert.deepEqual(await page.evaluate((i) => navigator.hid.devices[i].writes, index), []);
+  }
+  console.log("O3C v1 FF12 permanent 4004 after picker, real-time per-key readings passed");
   await page.goto(process.env.SITE || "http://127.0.0.1:48766/");
   await page.waitForSelector("#connect:enabled");
   await page.evaluate(() => {

@@ -77,9 +77,9 @@ export function installHid({ catalog = [], initial = [] } = {}) {
     }
     switchProfile(profile) {
       this.profile = profile;
-      this.layers = this.layerProfiles[profile];
-      this.leds = this.ledProfiles[profile];
-      this.lower = this.lowerProfiles[profile];
+      this.layers = this.layerProfiles[this.sharedLayers ? 0 : profile];
+      this.leds = this.ledProfiles[this.sharedLights ? 0 : profile];
+      this.lower = this.lowerProfiles[this.sharedLights ? 0 : profile];
     }
     sayo(id, packet) {
       const large = this.dualReports ? id === 0x22 : this.collections[0].usagePage === 0xff12;
@@ -109,16 +109,17 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         if (this.emptyInfo) payload = [];
       } else if (cmd === 0x15 && i === 1) {
         this.depthHeader = Array.from(frame.slice(0, 8));
-        if (this.shortDepthAckOnce) {
+        if (this.shortDepthAckOnce || this.alwaysAck || this.ackBeforeDepth) {
           this.shortDepthAckOnce = false;
           frame.fill(0, 8);
           view.setUint16(4, 0x4004, true);
-          view.setUint16(2, sum());
+          view.setUint16(2, sum(), true);
+          if (this.headerOnly && large) frame.copyWithin(2, 0, 2);
           const response = new Event("inputreport");
           response.reportId = id;
-          response.data = new DataView(frame.buffer, 1);
+          response.data = new DataView(frame.slice().buffer, 1);
           queueMicrotask(() => this.dispatchEvent(response));
-          return;
+          if (!this.ackBeforeDepth) return;
         }
         if (
           this.depthQueryRequiresPoll &&
@@ -126,7 +127,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
         ) {
           frame.fill(0, 8);
           view.setUint16(4, 0x4004, true);
-          view.setUint16(2, sum());
+          view.setUint16(2, sum(), true);
           const response = new Event("inputreport");
           response.reportId = id;
           response.data = new DataView(frame.buffer, 1);
@@ -156,6 +157,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
             for (const [j, v] of [1500, 1250, 100, 150, 200, 250].entries())
               new DataView(data.buffer).setUint16(12 + 2 * j, v, true);
           }
+          new DataView(data.buffer).setUint16(cmd === 20 ? 12 : 2, i === 1 ? 1250 : 0, true);
           list[i] = data;
         }
         if (!length) {
@@ -375,6 +377,7 @@ export function installHid({ catalog = [], initial = [] } = {}) {
           break;
         case 0x0202:
           this.commits.push(x);
+          (this.commitSlots ??= []).push(this.profile);
           break;
         default:
           throw Error("Unexpected HID request");

@@ -407,10 +407,14 @@ impl<T: Transport> SparkLink<T> {
         }
         if !matches!(
             &cmd,
-            Command::MacroSet { .. } | Command::MacroRead { .. } | Command::Depth
+            Command::MacroSet { .. }
+                | Command::MacroRead { .. }
+                | Command::Depth
+                | Command::ActiveProfile
         ) {
             self.macro_cache = None;
         }
+        let mut expected_profile = None;
         match cmd {
             Command::LightFrame { area } => return self.light_frame(area).await,
             Command::OptionsRead => return Ok(json!(self.options().await?)),
@@ -473,12 +477,16 @@ impl<T: Transport> SparkLink<T> {
                     return Err(STALE.into());
                 }
                 self.send(&[2, 3, 2, profile], 2).await?;
+                // The selector can update before the LED pages are loaded.
+                settle(75).await;
                 if self.active().await? != profile {
                     return Err(VERIFY.into());
                 }
+                expected_profile = Some(profile);
             }
             Command::Apply {
                 profile,
+                transient,
                 keys,
                 codes,
                 system,
@@ -533,15 +541,19 @@ impl<T: Transport> SparkLink<T> {
                         Some(&next.leds),
                     )?;
                 }
-                self.apply(&edits, profile).await?;
+                self.apply(&edits, profile, transient).await?;
                 if let Some(mode) = system
                     && mode != cached.view.system_mode
                 {
+                    if self.active().await? != profile {
+                        return Err(STALE.into());
+                    }
                     self.send(&[2, 4, 2, mode], 2).await?;
                     if self.get(&[2, 4, 1]).await?[3] != mode {
                         return Err(VERIFY.into());
                     }
                 }
+                expected_profile = Some(profile);
             }
             Command::RenameProfile { profile, name } => {
                 let cached = self.state.as_ref().ok_or(STALE)?;
@@ -732,6 +744,9 @@ impl<T: Transport> SparkLink<T> {
             }
         }
         let state = self.read().await?;
+        if expected_profile.is_some_and(|profile| profile != state.view.profile) {
+            return Err(STALE.into());
+        }
         let result = json!(state.view);
         self.state = Some(state);
         Ok(result)
@@ -844,7 +859,7 @@ impl<T: Transport> SparkLink<T> {
         Ok(())
     }
 
-    async fn apply(&mut self, edits: &[Edit], profile: u8) -> Result<()> {
+    async fn apply(&mut self, edits: &[Edit], profile: u8, transient: bool) -> Result<()> {
         for group in [2, 3, 4] {
             let mut changed = false;
             for edit in edits.iter().filter(|e| e.group == group) {
@@ -862,7 +877,7 @@ impl<T: Transport> SparkLink<T> {
                 self.verify(edit).await?;
                 changed = true;
             }
-            if changed {
+            if changed && !transient {
                 if self.active().await? != profile {
                     return Err(STALE.into());
                 }
