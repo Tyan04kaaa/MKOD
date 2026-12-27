@@ -174,6 +174,86 @@ export function unpackProfile(raw, state, byId, groups) {
   return next;
 }
 
+// Separate from portable profiles. Only readbacks from the device enter
+// these slots. Imported files, demo data and editor drafts never do.
+export function slotFields(state) {
+  const fields = { system: state.system_mode, hz: state.hz };
+  if (state.tuning) fields.tuning = state.tuning;
+  if (state.lower) fields.lower = state.lower;
+  for (const [prefix, zone] of [["", state], ["strip.", state.strip]]) {
+    if (!zone?.effects) continue;
+    fields[prefix + "light"] = zone.light;
+    fields[prefix + "palette"] = zone.palette.slice(1);
+    fields[prefix + "leds"] = zone.leds;
+  }
+  state.keys.forEach(({ travel, range, axis, curve, coefficient }, i) => {
+    fields["sensor." + i] = { travel, range, axis, curve, coefficient };
+    state.layers.forEach((row, layer) => {
+      fields["key." + layer + "." + i] = row[i];
+    });
+  });
+  return fields;
+}
+
+// Track ownership per setting. A later "save keymap" must not claim
+// the RGB settings, or remember a temporary colour from another slot.
+export function recordSlot(bank, before, after, equal) {
+  const old = slotFields(before);
+  const target = bank.slots[after.profile];
+  for (const [field, value] of Object.entries(slotFields(after))) {
+    if (equal(old[field], value)) continue;
+    target[field] = value;
+    bank.owners[field] = after.profile;
+  }
+  bank.last = after.profile;
+}
+
+export function slotPlan(bank, state, equal) {
+  const live = slotFields(state);
+  const desired = bank.slots[state.profile];
+  const edits = { op: "apply", transient: true, profile: state.profile, keys: [], codes: [] };
+  const expected = {};
+  let tuning, hz, manual = false;
+  for (const [field, current] of Object.entries(live)) {
+    const target = desired[field];
+    const owner = bank.owners[field];
+    if (!Number.isInteger(owner) || target === undefined || equal(target, current)) continue;
+    // Independent hardware slots already contain the right value. Only
+    // reverse a known shared value. Leave unrelated external edits alone.
+    if (![bank.last, owner].some((i) => equal(bank.slots[i]?.[field], current))) continue;
+    const [group, a, b] = field.split(".");
+    if (group === "hz") {
+      if (state.rates.includes(target)) hz = target; // requires USB reconnect
+      continue;
+    }
+    if (group === "tuning") {
+      tuning = target;
+    } else if (group === "sensor") {
+      const { row, col, code } = state.keys[a];
+      const preset = target.range !== current.range || target.coefficient !== current.coefficient;
+      if (target.axis !== current.axis || (preset && (!target.curve || !state.switch_writable))) {
+        manual = true;
+        continue;
+      }
+      edits.keys.push({
+        row, col, code, travel: target.travel,
+        ...(preset ? { preset: { range: target.range, curve: target.curve } } : {}),
+      });
+    } else if (group === "key") {
+      const { row, col } = state.keys[b];
+      edits.codes.push({ layer: +a, row, col, code: target });
+    } else {
+      const strip = group === "strip";
+      const key = strip ? a : group;
+      const dest = strip ? (edits.strip ??= structuredClone(state.strip)) : edits;
+      const source = strip ? state.strip : state;
+      dest[key] = key === "palette" ? [source.palette[0], ...target] : target;
+    }
+    expected[field] = target;
+  }
+  return { edits, expected, tuning, hz, manual };
+}
+
 const $ = (s) => document.querySelector(s);
 export function macroEditor({
   result,

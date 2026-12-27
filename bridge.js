@@ -62,7 +62,7 @@ export async function init(onLost, onChange = () => {}) {
     models = await native({ op: "catalog" });
     cache = await native({ op: "settingsList" });
   } else {
-    wasm = await import("./mkod.js?v=68c8af42b07f");
+    wasm = await import("./mkod.js?v=53f4a74d9844");
     await wasm.default();
     models = JSON.parse(wasm.catalog());
     navigator.hid?.addEventListener("connect", ({ device }) => {
@@ -118,8 +118,10 @@ function sparkReply(message, bytes) {
 }
 function exchange(device, id, message) {
   return new Promise((resolve, reject) => {
+    let pendingDepth;
     const end = () => {
       clearTimeout(timer);
+      clearTimeout(pendingDepth);
       device.removeEventListener("inputreport", receive);
     };
     const receive = (event) => {
@@ -132,6 +134,21 @@ function exchange(device, id, message) {
           : bytes[0] !== message[0] || bytes[5] !== message[5] || bytes[6] !== message[6]
       )
         return;
+      // Only the O3C live poll can have a short status followed by data.
+      // Keep the listener for the matching report. Rust checks either frame.
+      if (
+        (id === 0x21 || id === 0x22) &&
+        bytes[5] === 0x15 && bytes[6] === 1 && bytes[3] === 4 && bytes[4] === 0x40
+      ) {
+        if (pendingDepth === undefined) {
+          const status = bytes.slice();
+          pendingDepth = setTimeout(() => {
+            end();
+            resolve(status);
+          }, 28);
+        }
+        return;
+      }
       end();
       resolve(bytes.slice());
     };
